@@ -21,7 +21,7 @@ ALLOWED = frozenset([
     # stdlib modules this package actually uses
     "__future__", "argparse", "ast", "enum", "hashlib", "io", "json", "os",
     "re", "shutil", "subprocess", "sys", "tempfile", "time", "typing",
-    "pathlib", "collections", "dataclasses", "inspect", "textwrap", "traceback",
+    "pathlib", "collections", "copy", "dataclasses", "inspect", "textwrap", "traceback",
 ])
 
 # pytest is allowed as a *name* only inside a function body or behind an

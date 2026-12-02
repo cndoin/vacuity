@@ -357,6 +357,51 @@ class TestReportFormats(unittest.TestCase):
         self.assertIsNone(report.worst([]))
 
 
+class TestPython38Compatibility(unittest.TestCase):
+    """The tautology detector must not depend on ast.unparse (3.9+ only).
+
+    This is a regression test for a real bug that shipped: the canonicalisation
+    rendered the expression with ast.unparse, parsed it back, and substituted.
+    On 3.8 that function does not exist, the fallback produced a string ast.parse
+    rejected, a bare `except` swallowed it, and `assert result == area(2, 3)` was
+    no longer recognised as a tautology. Three py3.8 CI jobs went red while every
+    newer job passed.
+
+    Deleting ast.unparse for the duration of the test is the only way to exercise
+    that path from a modern interpreter.
+    """
+
+    def setUp(self):
+        self._had = hasattr(ast_module(), "unparse")
+        if self._had:
+            self._saved = ast_module().unparse
+            del ast_module().unparse
+
+    def tearDown(self):
+        if self._had:
+            ast_module().unparse = self._saved
+
+    def test_same_call_without_unparse(self):
+        found = scan(sources.TAUTOLOGY_SAME_CALL)
+        self.assertIn("TAUTOLOGY", kinds(found))
+
+    def test_via_variable_without_unparse(self):
+        # this is the case that broke
+        found = scan(sources.TAUTOLOGY_VIA_VARIABLE)
+        self.assertIn("TAUTOLOGY", kinds(found),
+                      msg="tautology via a bound variable is missed when "
+                          "ast.unparse is unavailable")
+
+    def test_no_false_positive_without_unparse(self):
+        found = scan(sources.GOOD_COMPARES_DIFFERENT_CALLS)
+        self.assertNotIn("TAUTOLOGY", kinds(found))
+
+
+def ast_module():
+    import ast
+    return ast
+
+
 class TestSelfScan(unittest.TestCase):
     """vacuity must survive being pointed at its own test suite."""
 

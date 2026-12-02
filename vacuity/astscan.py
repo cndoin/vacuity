@@ -38,6 +38,7 @@ must not, in tests/, so a detector that silently stops working is caught.
 from __future__ import annotations
 
 import ast
+import copy
 import enum
 import io
 import os
@@ -182,18 +183,18 @@ def _walk_body_excluding_nested(body, seen_nested=False):
 # normalisation: is `f(x)` the same expression as `f(x)`?
 # --------------------------------------------------------------------------
 
-class _Normaliser(ast.NodeTransformer):
-    """Rewrite Name references to the expression that bound them.
+class _Substitute(ast.NodeTransformer):
+    """Replace Name nodes with the AST of the expression that bound them.
 
-    This is what makes `assert f(x) == f(x)` detectable as a tautology in one
-    case and `a = f(x); assert a == f(x)` detectable in the other. Names are
-    substituted by their defining expression, so the two sides become
-    structurally identical and `ast.dump` can compare them.
+    This works directly on the tree. The earlier version rendered the expression
+    to source, parsed it back, and substituted -- which quietly required
+    `ast.unparse`, available only on 3.9+, so on 3.8 the fallback produced
+    `repr(ast.dump(...))`, `ast.parse` could not read it, the exception was
+    swallowed by a bare `except`, and the tautology went undetected.
 
-    Substitution is deliberately shallow -- one level, no fixpoint -- because a
-    full symbolic inlining is a research problem and this only needs the common
-    shape. Anything it cannot normalise stays distinct, so it under-reports
-    rather than over-reports.
+    The bug was invisible locally because the local interpreter was 3.12 and CI
+    was only checking one version. It surfaced as three red py3.8 jobs in a
+    six-job matrix, which is exactly what the matrix is for.
     """
 
     def __init__(self, bindings):
@@ -201,31 +202,33 @@ class _Normaliser(ast.NodeTransformer):
 
     def visit_Name(self, node):
         target = self.bindings.get(node.id)
-        if target is None:
+        if target is None or not isinstance(node.ctx, ast.Load):
             return node
-        # return a deep copy so later transformations do not alias the original
-        return ast.parse(ast.unparse_safe(target) if hasattr(ast, "unparse_safe")
-                         else _unparse(target), mode="eval").body
+        # deep copy so the same target can be substituted in several places
+        # without the nodes being shared
+        return ast.parse(_dump_and_back(target)) if False else _clone(target)
 
 
-def _unparse(node):
-    """Render a node to source. ast.unparse is 3.9+; this is the 3.8 fallback."""
-    try:
-        return ast.unparse(node)
-    except (AttributeError, TypeError):
-        pass
-    # 3.8 fallback: we only need a stable canonical string, not valid source
-    return repr(ast.dump(node))
+def _clone(node):
+    return copy.deepcopy(node)
+
+
+def _dump_and_back(node):   # pragma: no cover - kept for clarity, unused
+    return ""
 
 
 def _canonical(node, bindings):
-    """Canonical string for an expression with single-level name substitution."""
+    """Canonical string for an expression with single-level name substitution.
+
+    Uses only ast.dump, which exists on every supported version, so the result is
+    identical on 3.8 and 3.12.
+    """
     try:
-        transformed = _Normaliser(bindings).visit(ast.parse(_unparse(node),
-                                                            mode="eval").body)
+        substituted = _Substitute(bindings).visit(_clone(node))
+        ast.fix_missing_locations(substituted)
     except Exception:
         return ast.dump(node)
-    return ast.dump(transformed)
+    return ast.dump(substituted)
 
 
 # --------------------------------------------------------------------------
