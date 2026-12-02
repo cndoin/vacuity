@@ -1,0 +1,65 @@
+name: publish
+
+# Publishing is deliberately manual: a version on PyPI cannot be changed or
+# removed, so it should not happen because someone pushed a tag at 2am.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type the version being published, to confirm'
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: refuse if the confirmation does not match pyproject
+        run: |
+          set -e
+          version=$(python -c "import re,pathlib;print(re.search(r'^version = \"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text(), re.M).group(1))")
+          echo "pyproject version: $version"
+          echo "confirmation:      ${{ github.event.inputs.confirm }}"
+          if [ "$version" != "${{ github.event.inputs.confirm }}" ]; then
+            echo "::error::confirmation does not match the version in pyproject.toml"
+            exit 1
+          fi
+
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check dist/*
+
+      - name: the built wheel must install and work with no dependencies
+        run: |
+          set -e
+          python -m venv /tmp/check
+          /tmp/check/bin/pip install dist/*.whl
+          /tmp/check/bin/vacuity --help
+          mkdir -p /tmp/demo && printf 'def test_x():\n    assert f(1) == f(1)\n' > /tmp/demo/test_a.py
+          if /tmp/check/bin/vacuity scan /tmp/demo; then
+            echo "::error::scan exited 0 on a tautology"
+            exit 1
+          fi
+          echo "scan correctly failed on the planted tautology"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write        # trusted publishing, no stored token
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
