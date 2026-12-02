@@ -1,0 +1,373 @@
+"""Tests for vacuity.
+
+The point of this file is not coverage. It is that every detector is shown to fire
+where it should AND to stay quiet where it should not, so a detector that silently
+degrades into a no-op is caught.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from fixtures import sources  # noqa: E402
+from vacuity import astscan, report, runner  # noqa: E402
+from vacuity.astscan import Severity  # noqa: E402
+
+
+def kinds(found):
+    return sorted(f.kind for f in found)
+
+
+def scan(src):
+    return astscan.scan_source(src, "<test>")
+
+
+class TestTautologyDetector(unittest.TestCase):
+    """The detector that matters most: assertions comparing an expression to itself."""
+
+    def test_same_call_both_sides(self):
+        found = scan(sources.TAUTOLOGY_SAME_CALL)
+        self.assertIn("TAUTOLOGY", kinds(found))
+
+    def test_via_variable_bound_to_same_call(self):
+        # `a = f(x); assert a == f(x)` is the same defect wearing a variable
+        found = scan(sources.TAUTOLOGY_VIA_VARIABLE)
+        self.assertIn("TAUTOLOGY", kinds(found))
+
+    def test_different_call_arguments_both_sides(self):
+        found = scan(sources.TAUTOLOGY_DIFFERENT_SIDES)
+        self.assertIn("TAUTOLOGY", kinds(found))
+
+    def test_severity_is_error(self):
+        found = scan(sources.TAUTOLOGY_SAME_CALL)
+        taut = [f for f in found if f.kind == "TAUTOLOGY"]
+        self.assertTrue(taut)
+        self.assertEqual(taut[0].severity, Severity.ERROR)
+
+    def test_does_not_fire_on_literal(self):
+        found = scan(sources.GOOD_COMPARES_LITERAL)
+        self.assertNotIn("TAUTOLOGY", kinds(found))
+
+    def test_does_not_fire_on_genuine_roundtrip(self):
+        # decode(encode(7)) == 7: different expressions, must not be flagged
+        found = scan(sources.GOOD_COMPARES_DIFFERENT_CALLS)
+        self.assertNotIn("TAUTOLOGY", kinds(found))
+
+    def test_does_not_fire_on_two_distinct_variables(self):
+        found = scan(sources.GOOD_TWO_VARIABLES_DISTINCT)
+        self.assertNotIn("TAUTOLOGY", kinds(found))
+
+
+class TestNoAssertionDetector(unittest.TestCase):
+
+    def test_flags_test_with_no_assertion(self):
+        self.assertIn("NO_ASSERTION", kinds(scan(sources.NO_ASSERTION)))
+
+    def test_is_only_info_severity(self):
+        # a smoke test legitimately has no assertion, so this must not be an error
+        found = [f for f in scan(sources.NO_ASSERTION)
+                 if f.kind == "NO_ASSERTION"]
+        self.assertEqual(found[0].severity, Severity.INFO)
+
+    def test_unittest_assertion_method_counts(self):
+        found = scan(sources.GOOD_ASSERTS_VIA_UNITTEST)
+        self.assertNotIn("NO_ASSERTION", kinds(found))
+
+    def test_pytest_raises_counts(self):
+        found = scan(sources.GOOD_RAISES_IS_AN_ASSERTION)
+        self.assertNotIn("NO_ASSERTION", kinds(found))
+
+    def test_does_not_flag_non_test_function(self):
+        found = scan(sources.GOOD_NOT_A_TEST_FUNCTION)
+        self.assertNotIn("NO_ASSERTION", kinds(found))
+
+
+class TestUnreachableDetector(unittest.TestCase):
+
+    def test_assertion_after_return(self):
+        self.assertIn("UNREACHABLE", kinds(scan(sources.UNREACHABLE_AFTER_RETURN)))
+
+    def test_assertion_after_raise(self):
+        self.assertIn("UNREACHABLE", kinds(scan(sources.UNREACHABLE_AFTER_RAISE)))
+
+    def test_unreachable_is_an_error(self):
+        found = [f for f in scan(sources.UNREACHABLE_AFTER_RETURN)
+                 if f.kind == "UNREACHABLE"]
+        self.assertEqual(found[0].severity, Severity.ERROR)
+
+    def test_conditional_assertion_is_reachable(self):
+        # an assertion inside `if value > 5:` can run; must not be flagged
+        found = scan(sources.GOOD_ASSERTION_AFTER_CONDITIONAL)
+        self.assertNotIn("UNREACHABLE", kinds(found))
+
+
+class TestSuppressionDetector(unittest.TestCase):
+
+    def test_skip_decorator(self):
+        self.assertIn("SUPPRESSED", kinds(scan(sources.SUPPRESSED_SKIP)))
+
+    def test_xfail_decorator(self):
+        self.assertIn("SUPPRESSED", kinds(scan(sources.SUPPRESSED_XFAIL)))
+
+    def test_runtime_skip(self):
+        self.assertIn("SUPPRESSED", kinds(scan(sources.SUPPRESSED_RUNTIME_SKIP)))
+
+
+class TestSwallowedExceptionDetector(unittest.TestCase):
+
+    def test_bare_except_pass(self):
+        self.assertIn("SWALLOWED", kinds(scan(sources.SWALLOWED_BARE_EXCEPT)))
+
+    def test_typed_except_pass(self):
+        self.assertIn("SWALLOWED", kinds(scan(sources.SWALLOWED_IMPORT_ERROR)))
+
+    def test_swallowed_is_an_error(self):
+        found = [f for f in scan(sources.SWALLOWED_BARE_EXCEPT)
+                 if f.kind == "SWALLOWED"]
+        self.assertEqual(found[0].severity, Severity.ERROR)
+
+    def test_handler_that_reraises_is_fine(self):
+        found = scan(sources.GOOD_EXCEPT_HANDLER_RERAISES)
+        self.assertNotIn("SWALLOWED", kinds(found))
+
+    def test_handler_that_asserts_is_fine(self):
+        found = scan(sources.GOOD_EXCEPT_HANDLER_ASSERTS)
+        self.assertNotIn("SWALLOWED", kinds(found))
+
+    def test_handler_that_assigns_is_fine(self):
+        found = scan(sources.GOOD_EMPTY_EXCEPT_WITH_STATEMENT)
+        self.assertNotIn("SWALLOWED", kinds(found))
+
+
+class TestCleanSourcesStayClean(unittest.TestCase):
+    """The most important class: no false positives on reasonable tests."""
+
+    CLEAN = [
+        ("GOOD_COMPARES_LITERAL", sources.GOOD_COMPARES_LITERAL),
+        ("GOOD_COMPARES_DIFFERENT_CALLS", sources.GOOD_COMPARES_DIFFERENT_CALLS),
+        ("GOOD_TWO_VARIABLES_DISTINCT", sources.GOOD_TWO_VARIABLES_DISTINCT),
+        ("GOOD_ASSERTS_VIA_UNITTEST", sources.GOOD_ASSERTS_VIA_UNITTEST),
+        ("GOOD_RAISES_IS_AN_ASSERTION", sources.GOOD_RAISES_IS_AN_ASSERTION),
+        ("GOOD_ASSERTION_AFTER_CONDITIONAL",
+         sources.GOOD_ASSERTION_AFTER_CONDITIONAL),
+        ("GOOD_EXCEPT_HANDLER_RERAISES", sources.GOOD_EXCEPT_HANDLER_RERAISES),
+        ("GOOD_EXCEPT_HANDLER_ASSERTS", sources.GOOD_EXCEPT_HANDLER_ASSERTS),
+        ("GOOD_HELPER_DEFINES_ASSERTION", sources.GOOD_HELPER_DEFINES_ASSERTION),
+        ("GOOD_EMPTY_EXCEPT_WITH_STATEMENT",
+         sources.GOOD_EMPTY_EXCEPT_WITH_STATEMENT),
+        ("GOOD_ASSERT_IN_NESTED_FUNCTION",
+         sources.GOOD_ASSERT_IN_NESTED_FUNCTION),
+        ("GOOD_CLASS_SETUP", sources.GOOD_CLASS_SETUP),
+    ]
+
+    def test_no_false_positives(self):
+        for name, src in self.CLEAN:
+            with self.subTest(fixture=name):
+                found = scan(src)
+                errors = [f for f in found if f.severity >= Severity.WARNING]
+                self.assertEqual(
+                    [], [f.kind for f in errors],
+                    msg="%s: unexpected finding %r" % (name, kinds(found)))
+
+    def test_at_least_the_tautology_fixtures_are_clean(self):
+        # guards against a detector that fires on everything, which the loop
+        # above would not distinguish from a detector that works
+        for name in ("GOOD_COMPARES_LITERAL", "GOOD_COMPARES_DIFFERENT_CALLS"):
+            src = dict(self.CLEAN)[name]
+            self.assertEqual([], [f for f in scan(src)
+                                  if f.kind == "TAUTOLOGY"])
+
+
+class TestMultipleFindings(unittest.TestCase):
+
+    def test_finds_several_in_one_function(self):
+        found = scan(sources.MULTIPLE_PROBLEMS)
+        ks = set(kinds(found))
+        self.assertIn("TAUTOLOGY", ks)
+        self.assertIn("SWALLOWED", ks)
+        self.assertIn("SUPPRESSED", ks)
+
+    def test_line_numbers_are_populated(self):
+        found = scan(sources.MULTIPLE_PROBLEMS)
+        for f in found:
+            self.assertGreater(f.line, 0, msg="%r has no line number" % f)
+
+    def test_function_name_is_attributed(self):
+        found = scan(sources.MULTIPLE_PROBLEMS)
+        self.assertTrue(any(f.function == "test_everything_wrong"
+                            for f in found))
+
+
+class TestMutationGeneration(unittest.TestCase):
+    """The verify path depends on mutations being generated and applicable."""
+
+    SOURCE = (
+        "def area(w, h):\n"
+        "    if w < 0:\n"
+        "        return 0\n"
+        "    return w * h + 1\n"
+    )
+
+    def test_generates_mutations(self):
+        muts = runner.mutations_for_source(self.SOURCE)
+        self.assertTrue(muts, "no mutations generated for a function with "
+                              "a comparison and two constants")
+
+    def test_finds_a_constant_mutation(self):
+        muts = runner.mutations_for_source(self.SOURCE)
+        self.assertTrue(any(m.kind == "constant" for m in muts))
+
+    def test_finds_a_comparison_mutation(self):
+        muts = runner.mutations_for_source(self.SOURCE)
+        self.assertTrue(any(m.kind == "compare" for m in muts))
+
+    def test_applying_a_mutation_changes_the_source(self):
+        muts = runner.mutations_for_source(self.SOURCE)
+        applied = [runner.apply_mutation(self.SOURCE, m) for m in muts]
+        changed = [a for a in applied if a != self.SOURCE]
+        self.assertGreater(len(changed), 0)
+
+    def test_every_applied_mutation_still_parses(self):
+        # a mutation that breaks the syntax would make every test fail, which
+        # would look like the tests caught it
+        import ast
+        for m in runner.mutations_for_source(self.SOURCE):
+            out = runner.apply_mutation(self.SOURCE, m)
+            if out == self.SOURCE:
+                continue
+            try:
+                ast.parse(out)
+            except SyntaxError as exc:
+                self.fail("mutation %r produced invalid syntax: %s" % (m, exc))
+
+    def test_unparseable_source_yields_no_mutations(self):
+        self.assertEqual([], runner.mutations_for_source("def broken(:\n"))
+
+    def test_mutation_is_actually_applied_at_the_right_place(self):
+        # mutations are only collected inside function bodies, so the fixture
+        # has to be a function. Module-level assignments are deliberately
+        # excluded -- see _Mutator's docstring for why.
+        src = (
+            "def f():\n"
+            "    x = 5\n"
+            "    y = 7\n"
+            "    return x + y\n"
+        )
+        muts = runner.mutations_for_source(src)
+        first = [m for m in muts if m.lineno == 2]
+        self.assertTrue(first, "expected a mutation on line 2, got %r" % (muts,))
+        out = runner.apply_mutation(src, first[0])
+        self.assertNotEqual(out.splitlines()[1], "    x = 5")
+        self.assertEqual(out.splitlines()[2], "    y = 7",
+                         "mutated the wrong line")
+
+    def test_module_level_constants_are_not_mutated(self):
+        # a default like M_DEFAULT is overridden by every caller; reporting its
+        # survivor as an untested branch is noise
+        src = "M_DEFAULT = 1.0\n\n\ndef f():\n    return M_DEFAULT * 2.0\n"
+        muts = runner.mutations_for_source(src)
+        self.assertTrue(muts, "should still mutate inside the function")
+        self.assertFalse([m for m in muts if m.lineno == 1],
+                         "module-level M_DEFAULT must not be mutated: %r"
+                         % (muts,))
+
+
+class TestJournalRecovery(unittest.TestCase):
+    """A killed run must not leave source modified."""
+
+    def test_journal_restores_modified_file(self):
+        import tempfile
+        import io
+        d = tempfile.mkdtemp()
+        try:
+            path = os.path.join(d, "mod.py")
+            original = "a = 1\n"
+            with io.open(path, "w", encoding="utf-8") as fh:
+                fh.write(original)
+            j = runner.Journal(d)
+            j.record(path, original)
+            # simulate a crash after the file was mutated
+            with io.open(path, "w", encoding="utf-8") as fh:
+                fh.write("a = 2\n")
+            restored = j.restore_pending()
+            self.assertIn(path, restored)
+            with io.open(path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), original)
+        finally:
+            import shutil
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_journal_leaves_untouched_file_alone(self):
+        import tempfile
+        import io
+        d = tempfile.mkdtemp()
+        try:
+            path = os.path.join(d, "ok.py")
+            with io.open(path, "w", encoding="utf-8") as fh:
+                fh.write("a = 1\n")
+            j = runner.Journal(d)
+            j.record(path, "a = 1\n")
+            self.assertEqual([], j.restore_pending())
+        finally:
+            import shutil
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestReportFormats(unittest.TestCase):
+
+    def test_text_report_contains_location_and_kind(self):
+        found = scan(sources.TAUTOLOGY_SAME_CALL)
+        text = report.format_text(found)
+        # the message must carry enough to identify the problem, since the kind
+        # code alone is not shown in the default text format
+        self.assertIn("same expression", text)
+        self.assertIn("<test>", text)
+        self.assertIn("ERROR", text)
+
+    def test_json_report_is_valid_json(self):
+        import json
+        found = scan(sources.MULTIPLE_PROBLEMS)
+        data = json.loads(report.format_json(found))
+        self.assertEqual(len(data["findings"]), len(found))
+        self.assertIn("counts", data)
+        for f in data["findings"]:
+            self.assertIn("severity", f)
+            self.assertIn("line", f)
+
+    def test_github_format_has_workflow_commands(self):
+        found = scan(sources.TAUTOLOGY_SAME_CALL)
+        out = report.format_github(found)
+        self.assertTrue(out.startswith("::"))
+        self.assertIn("file=", out)
+
+    def test_counts_add_up(self):
+        found = scan(sources.MULTIPLE_PROBLEMS)
+        c = report.counts(found)
+        self.assertEqual(sum(c.values()), len(found))
+
+    def test_empty_findings_format_cleanly(self):
+        self.assertIn("0 finding", report.format_text([]))
+        self.assertIsNone(report.worst([]))
+
+
+class TestSelfScan(unittest.TestCase):
+    """vacuity must survive being pointed at its own test suite."""
+
+    def test_own_suite_has_no_errors(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        found = astscan.scan_tree(here)
+        errors = [f for f in found if f.severity >= Severity.ERROR]
+        self.assertEqual(
+            [], [str(f) for f in errors],
+            msg="vacuity reports errors in its own tests")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vacuity"
+version = "0.1.0"
+description = "Find tests that pass no matter what your code does"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "cndoin" }]
+keywords = [
+  "testing", "mutation-testing", "test-quality", "static-analysis",
+  "tautology", "vacuous-tests", "python",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.8",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.optional-dependencies]
+# only `vacuity verify` needs pytest; `vacuity scan` has no dependencies at all
+verify = ["pytest>=7"]
+
+[project.scripts]
+vacuity = "vacuity.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/cndoin/vacuity"
+Issues = "https://github.com/cndoin/vacuity/issues"
+
+[tool.setuptools]
+packages = ["vacuity"]

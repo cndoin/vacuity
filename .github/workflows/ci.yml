@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-latest is 26.04, which has no python 3.8 build in the
+          # actions/python-versions manifest; setup-python fails before any code
+          # runs. Pin the floor check to the image that actually has 3.8.
+          - { os: ubuntu-24.04, python: "3.8" }
+          - { os: ubuntu-latest, python: "3.10" }
+          - { os: ubuntu-latest, python: "3.12" }
+          - { os: macos-latest, python: "3.8" }
+          - { os: macos-latest, python: "3.12" }
+          - { os: windows-latest, python: "3.8" }
+          - { os: windows-latest, python: "3.12" }
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: the static path has no dependencies
+        run: python tools/check_no_deps.py
+
+      - name: tests
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: detect the four kinds of vacuous test
+        shell: bash
+        run: python tools/selftest.py
+
+      - name: install and smoke the CLI
+        run: |
+          python -m pip install -e .
+          vacuity explain
+          vacuity scan . --min-severity warning
+
+  verify:
+    name: mutation verification works
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install -e '.[verify]'
+
+      # Run the real mutation pass against the fixture project, whose suite is
+      # known-good, and require that it catches the mutants. If verify silently
+      # stops working this job goes red.
+      - name: verify catches planted defects
+        run: python tools/verify_selftest.py
+
+  package:
+    name: it installs from a clean checkout
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install .
+      - run: vacuity scan . --min-severity warning
+      - name: never leaves a journal behind
+        run: test ! -f .vacuity-journal.json

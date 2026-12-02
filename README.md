@@ -1,0 +1,220 @@
+# vacuity
+
+**Tests that pass no matter what your code does still look green.**
+
+I pointed this at a test suite with 68 passing tests and a 10/10 green CI matrix.
+It found **9 behaviours nothing tested** — every one of them a boundary condition:
+
+```
+SURVIVED  photonring/kerr.py:178    <=  ->  <     compute_ladder(...) 
+SURVIVED  photonring/kerr.py:180    or  ->  and   
+SURVIVED  photonring/lens.py:65     <=  ->  <   
+SURVIVED  photonring/lens.py:74     <=  ->  <   
+SURVIVED  photonring/metric.py:130  <=  ->  <   
+
+21 mutations, 9 survived, 57.1% caught
+```
+
+Read that as: change `<=` to `<` in the source, run the whole suite, and **every
+test still passes**. The suite is green and those lines are unchecked.
+
+That is not a coverage problem. Coverage said 100%.
+
+```
+pip install vacuity
+vacuity scan .        # static, instant, no dependencies, no execution
+vacuity verify .      # mutation testing: change the code, run the tests
+```
+
+---
+
+## The four ways a test cannot fail
+
+All four produce the same green badge.
+
+### 1. Tautology — both sides are the same expression
+
+```python
+assert square(3) == square(3)          # passes for any square()
+```
+
+Less obvious, and more common in generated code:
+
+```python
+result = area(2, 3)
+assert result == area(2, 3)            # the variable is not an independent value
+```
+
+vacuity resolves the variable back to its defining expression, so both forms are
+caught. It does **not** fire on:
+
+```python
+assert decode(encode(7)) == 7          # different expressions, real check
+```
+
+### 2. No assertion
+
+```python
+def test_compute():
+    compute(10)                        # calls it, checks nothing
+```
+
+Reported as `INFO`, not an error — a smoke test that only proves the code does not
+raise is a legitimate test. Making that an error would train people to ignore the
+tool.
+
+### 3. Unreachable assertion
+
+```python
+def test_thing():
+    value = compute(10)
+    return value
+    assert value == 42                 # never executes
+```
+
+### 4. Swallowed failure
+
+```python
+try:
+    assert compute(1) == 2
+except Exception:
+    pass                               # discards exactly the failure
+```
+
+Plus `@skip` / `@xfail` / runtime skips, which are the same idea declared openly.
+
+---
+
+## Why this exists
+
+Mutation testing is the ground truth and it has been around for decades:
+[stryker](https://github.com/stryker-mutator/stryker-js),
+[mutmut](https://github.com/boxed/mutmut),
+[cosmic-ray](https://github.com/sixty-north/cosmic-ray),
+[pitest](https://github.com/hcoles/pitest).
+
+Two things stop people running it:
+
+**It is slow.** Those tools run your suite once per mutant. On a real project that
+is hours, so it lives in a nightly job nobody reads.
+
+**It does not tell you which test is the problem.** A mutation score is a number.
+The question people actually have is narrower: *which of my tests is doing nothing,
+and why?*
+
+vacuity addresses both. `vacuity scan` is static — it finds the four shapes above
+in milliseconds, with no dependencies, on code you cannot even run. `vacuity
+verify` is the honest version, and it is scoped so the output answers "what is
+untested" rather than "what is my score".
+
+## What it does not do
+
+- **It cannot know that `assert result == 42` is wrong.** Only that it is not
+  structurally vacuous. Detecting a wrong expected value requires changing the
+  code and observing the test, which is `verify`, not `scan`.
+- **It does not measure coverage.** Coverage and vacuity are orthogonal. The
+  `<=`→`<` findings above were on lines that were executed and covered.
+- **`verify` is not a full mutation-testing framework.** Five operators, one file
+  at a time, no test-to-mutant mapping optimisation. It is sized for "run it on a
+  package before you publish", not for a monorepo CI gate.
+
+## The mutation operators
+
+Deliberately few. An exhaustive operator set makes the tool too slow to run.
+
+| operator | example |
+|---|---|
+| `constant` | `x + 1` → `x + 2` |
+| `compare` | `a < b` → `a <= b` |
+| `boolean` | `a and b` → `a or b` |
+| `return` | drop a return value |
+| `branch` | invert a branch test |
+
+**Only code inside function bodies is mutated.** Module-level constants and
+function default arguments are deliberately skipped. The first version of this
+tool mutated them, and produced a 40%-caught score that was mostly
+`M_DEFAULT = 1.0` and `width=900` repeated across modules — technically true,
+practically worthless, and it buried the real findings.
+
+## Safety
+
+`verify` rewrites your source files. That is a serious thing for a tool to do, so:
+
+- every mutation is **journalled to disk and fsynced before it is applied**
+- the original bytes are hashed, and compared before restoring
+- a timeout, crash, or Ctrl-C restores before propagating
+- a killed run leaves a journal; the next run restores from it before doing
+  anything else
+- `--dry-run` lists what would be mutated and touches nothing
+
+The journal mechanism exists because I wrote a mutation tool that got killed
+mid-run and left a source file corrupted. That is a real failure mode, not a
+theoretical one.
+
+## Usage
+
+```bash
+# static scan — no dependencies, no execution
+vacuity scan .
+vacuity scan tests/ --json
+vacuity scan . --min-severity warning
+vacuity scan . --allow NO_ASSERTION       # you have decided smoke tests are fine
+
+# mutation testing — needs pytest in the target environment
+vacuity verify . --dry-run                # what would be mutated
+vacuity verify . --target tests --max-per-file 5
+vacuity verify . --timeout 120 --all-py   # include files no test imports
+```
+
+Exit codes: `0` clean, `1` findings worth failing on, `2` could not run.
+
+In CI:
+
+```yaml
+- run: pip install vacuity
+- run: vacuity scan . --min-severity warning
+
+# optional, slower
+- run: pip install 'vacuity[verify]'
+- run: vacuity verify . --max-per-file 3
+```
+
+GitHub Actions annotations:
+
+```bash
+vacuity scan . --github
+```
+
+## Install
+
+```bash
+pip install vacuity                  # scan only, zero dependencies
+pip install 'vacuity[verify]'        # adds pytest for the mutation pass
+```
+
+Python 3.8+. Standard library only, enforced by CI.
+
+## Every finding this tool reports, it reports on itself
+
+The suite has 46 tests, and its main job is proving the detectors can fail:
+
+- **each detector is tested against a fixture that must be flagged and one that
+  must not.** A detector that fires on everything is as useless as one that fires
+  on nothing, and the paired fixtures are what tell the two apart.
+- `TestSelfScan` runs vacuity on vacuity's own tests and requires zero errors.
+- Ten clean fixtures (literal comparisons, round-trip encodes, assertions in
+  `except` handlers that re-raise, assertions inside nested functions, helper
+  functions that assert) must produce **no** findings above `INFO`.
+
+Three real bugs were found this way while building it, and the details are in the
+tests:
+
+- the unreachable detector never checked the function's own body, so it missed
+  `return` followed by `assert` — the simplest case of the whole detector
+- `visit_Module` was written to skip module constants and did not, because a
+  discarded mutation list was still being appended to
+- mutating default arguments buried the real findings
+
+## License
+
+MIT.

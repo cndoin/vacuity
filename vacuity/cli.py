@@ -1,0 +1,338 @@
+"""Command line: vacuity scan, vacuity verify, vacuity explain."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import sys
+from typing import List, Optional
+
+from . import astscan, report, runner
+from .astscan import Severity
+
+
+def _force_utf8_stdio() -> None:
+    """Windows consoles default to cp1252/cp936; do not crash on output."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (TypeError, ValueError, OSError):
+                pass
+
+
+def _emit(text: str) -> None:
+    stream = sys.stdout
+    try:
+        stream.write(text + "\n")
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "utf-8"
+        stream.write(text.encode(enc, "replace").decode(enc, "replace") + "\n")
+
+
+# --------------------------------------------------------------------------
+# scan
+# --------------------------------------------------------------------------
+
+def cmd_scan(args) -> int:
+    root = args.path
+    if os.path.isfile(root):
+        findings = astscan.scan_file(root)
+    else:
+        findings = astscan.scan_tree(root, include_all_py=args.all_py)
+
+    if args.min_severity:
+        floor = getattr(Severity, args.min_severity.upper(), Severity.INFO)
+        findings = [f for f in findings if f.severity >= floor]
+
+    allowed = set(args.allow or ())
+    if allowed:
+        findings = [f for f in findings if f.kind not in allowed]
+
+    findings.sort(key=lambda f: (f.path, f.line, -int(f.severity)))
+
+    if args.json:
+        _emit(report.format_json(findings))
+    elif args.github:
+        text = report.format_github(findings)
+        if text:
+            _emit(text)
+    else:
+        _emit(report.format_text(findings, sys.stdout))
+
+    worst = report.worst(findings)
+    if worst is None:
+        return 0
+    if worst >= Severity.ERROR and not args.no_fail:
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------
+# verify
+# --------------------------------------------------------------------------
+
+def cmd_verify(args) -> int:
+    root = os.path.abspath(args.path)
+    journal = runner.Journal(root)
+
+    restored = journal.restore_pending()
+    if restored:
+        _emit("restored %d file(s) left modified by a previous run:" % len(restored))
+        for p in restored:
+            _emit("  " + p)
+        _emit("")
+
+    if not runner.pytest_available():
+        _emit("vacuity verify needs pytest, which is not importable here.")
+        _emit("  install it:  pip install pytest")
+        _emit("  or use:      vacuity scan   (no dependencies, no execution)")
+        return 2
+
+    # discover candidate source files
+    sources = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in astscan.DEFAULT_EXCLUDE]
+        for name in sorted(filenames):
+            if not name.endswith(".py"):
+                continue
+            if astscan._looks_like_test_file(name):
+                continue
+            if name == "conftest.py":
+                continue
+            sources.append(os.path.join(dirpath, name))
+
+    if not sources:
+        _emit("no non-test python files under " + root)
+        return 2
+
+    # Only mutate code the tests actually import. A helper script nobody imports
+    # has no tests by construction, and reporting it as an untested survivor is
+    # noise that hides the real findings.
+    reachable = []
+    skipped_unimported = []
+    for path in sources:
+        imported = runner.tests_import_module(root, path)
+        if imported is False and not args.all_py:
+            skipped_unimported.append(os.path.relpath(path, root))
+            continue
+        reachable.append(path)
+    sources = reachable
+
+    if skipped_unimported:
+        _emit("skipping %d file(s) that no test imports:"
+              % len(skipped_unimported))
+        for name in skipped_unimported:
+            _emit("  " + name)
+        _emit("  (pass --all-py to mutate them anyway)")
+        _emit("")
+
+    if not sources:
+        _emit("no test-reachable source files to mutate")
+        return 2
+
+    total = 0
+    survived_total = 0
+    results = []
+
+    _emit("verifying %d source file(s) under %s" % (len(sources), root))
+    _emit("")
+
+    for path in sources:
+        with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
+            original = fh.read()
+        muts = runner.mutations_for_source(original)
+        if not muts:
+            continue
+        if args.max_per_file:
+            muts = muts[:args.max_per_file]
+
+        rel = os.path.relpath(path, root)
+        survived = []
+        for mut in muts:
+            mutated = runner.apply_mutation(original, mut)
+            if mutated == original:
+                continue
+            if args.dry_run:
+                _emit("  would mutate %s:%d  %s -> %s"
+                      % (rel, mut.lineno, mut.before, mut.after))
+                total += 1
+                continue
+
+            # journal BEFORE writing
+            journal.record(path, original)
+            try:
+                with io.open(path, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(mutated)
+                res = runner.run_test_target(args.target or "tests", cwd=root,
+                                             timeout=args.timeout)
+            finally:
+                with io.open(path, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(original)
+
+            caught = not res.passed
+            total += 1
+            journal.add_result(path, mut, caught)
+            if not caught:
+                survived_total += 1
+                survived.append(mut)
+                results.append({"file": rel, "mutation": mut.as_dict()})
+                _emit("  SURVIVED  %s:%d  %s -> %s  (%s)"
+                      % (rel, mut.lineno, mut.before, mut.after, mut.kind))
+            elif args.verbose:
+                _emit("  caught    %s:%d  %s -> %s"
+                      % (rel, mut.lineno, mut.before, mut.after))
+
+        if survived and not args.dry_run:
+            _emit("")
+            _emit("  %s: %d/%d mutations survived -- your tests did not notice"
+                  % (rel, len(survived), len(muts)))
+            _emit("")
+
+    journal.clear()
+
+    if args.dry_run:
+        _emit("")
+        _emit("%d mutation(s) would be applied. Nothing was modified." % total)
+        return 0
+
+    _emit("")
+    if total == 0:
+        _emit("no mutations could be generated; nothing was verified")
+        return 2
+    pct = 100.0 * (total - survived_total) / total
+    _emit("%d mutation(s), %d survived, %.1f%% caught" % (total, survived_total, pct))
+    if survived_total:
+        _emit("")
+        _emit("A surviving mutation means the code changed and every test still passed.")
+        _emit("Those are the lines your suite does not actually check.")
+        return 1
+    _emit("every mutation was caught -- the tests do constrain the code")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# explain
+# --------------------------------------------------------------------------
+
+_EXPLAIN = """\
+vacuity: tests that pass no matter what the code does.
+
+WHY THIS EXISTS
+
+A green test suite is evidence of nothing unless the tests can go red. In practice
+four things make a test unable to fail, and all four look identical in a CI badge:
+
+  TAUTOLOGY    assert f(x) == f(x)
+               Both sides are the same expression. Passes for every f.
+
+  TAUTOLOGY    a = f(x); assert a == f(x)
+               Also the same expression. The variable is not an independent value.
+
+  NO_ASSERTION the test calls the code and checks nothing
+               Common in generated tests: the call is made, nothing is compared.
+
+  UNREACHABLE  the assertion sits after a return, or inside `if False:`
+               It exists, so coverage may count it, and it never executes.
+
+  SWALLOWED    try: ... except Exception: pass
+               The handler discards exactly the signal the test exists to catch.
+
+  SUPPRESSED   @skip, @xfail, or a runtime skip
+               A test that does not run cannot fail.
+
+WHAT IT DOES NOT CLAIM
+
+The static scan finds shapes. It cannot know that `assert result == 42` is wrong
+when the right answer is 43. That requires changing the code and watching the test,
+which is what `vacuity verify` does:
+
+    vacuity scan .            fast, static, no dependencies, no execution
+    vacuity verify .          mutation testing: change the code, run the tests
+    vacuity verify . --dry-run   show what would be mutated, touch nothing
+
+The static scan is the one you can run on every save. The verify pass is the
+ground truth, and it is slower because it runs your suite once per mutation.
+
+KI COMMIT
+
+`--no-fail` reports findings without a non-zero exit.
+`--allow NO_ASSERTION` silences a detector you have decided is fine.
+`--min-severity warning` hides the info-level findings.
+
+A NOTE ON NO_ASSERTION
+
+A test that only calls a function can still be useful: it proves the code does not
+raise. That is why NO_ASSERTION is INFO and not an error. If a test is a smoke
+test, the honest fix is a comment saying so, or `--allow NO_ASSERTION`.
+"""
+
+
+def cmd_explain(args) -> int:
+    _emit(_EXPLAIN)
+    if args.show_mutations:
+        _emit(runner._MUTATIONS_DESC)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# entry point
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="vacuity",
+        description="Find tests that cannot fail.")
+    sub = p.add_subparsers(dest="command")
+
+    s = sub.add_parser("scan", help="static scan, no execution")
+    s.add_argument("path", nargs="?", default=".")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--github", action="store_true",
+                   help="GitHub Actions annotations")
+    s.add_argument("--all-py", action="store_true",
+                   help="scan every .py, not only test_*.py")
+    s.add_argument("--min-severity", choices=["info", "warning", "error"])
+    s.add_argument("--allow", action="append", metavar="KIND",
+                   help="ignore a detector, repeatable")
+    s.add_argument("--no-fail", action="store_true",
+                   help="always exit 0")
+    s.set_defaults(func=cmd_scan)
+
+    v = sub.add_parser("verify",
+                       help="mutation testing: prove the tests can fail")
+    v.add_argument("path", nargs="?", default=".")
+    v.add_argument("--target", default=None,
+                   help="pytest target, default 'tests'")
+    v.add_argument("--timeout", type=float, default=120.0,
+                   help="seconds per test run")
+    v.add_argument("--max-per-file", type=int, default=0,
+                   help="cap mutations per file (0 = no cap)")
+    v.add_argument("--dry-run", action="store_true")
+    v.add_argument("--verbose", "-v", action="store_true")
+    v.add_argument("--all-py", action="store_true",
+                   help="mutate every .py, not only files a test imports")
+    v.set_defaults(func=cmd_verify)
+
+    e = sub.add_parser("explain", help="what each finding means")
+    e.add_argument("--show-mutations", action="store_true")
+    e.set_defaults(func=cmd_explain)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _force_utf8_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 2
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
