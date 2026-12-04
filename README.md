@@ -21,10 +21,20 @@ test still passes**. The suite is green and those lines are unchecked.
 That is not a coverage problem. Coverage said 100%.
 
 ```
-pip install vacuity
-vacuity scan .        # static, instant, no dependencies, no execution
-vacuity verify .      # mutation testing: change the code, run the tests
+git clone https://github.com/cndoin/vacuity && cd vacuity
+python -m vacuity scan .    # static, instant, no dependencies, no execution
+python -m vacuity verify .  # mutation testing: change the code, run the tests
 ```
+
+Nothing to install for the above — `python -m vacuity` runs straight from the clone.
+To get the `vacuity` command on your PATH instead:
+
+```
+pip install -e .            # from the clone; installs the CLI entry point
+vacuity scan .
+```
+
+> Not on PyPI yet, so `pip install vacuity` does not work. Use one of the two forms above.
 
 ---
 
@@ -171,11 +181,11 @@ Exit codes: `0` clean, `1` findings worth failing on, `2` could not run.
 In CI:
 
 ```yaml
-- run: pip install vacuity
+- run: pip install -e .
 - run: vacuity scan . --min-severity warning
 
 # optional, slower
-- run: pip install 'vacuity[verify]'
+- run: pip install -e '.[verify]'
 - run: vacuity verify . --max-per-file 3
 ```
 
@@ -188,8 +198,9 @@ vacuity scan . --github
 ## Install
 
 ```bash
-pip install vacuity                  # scan only, zero dependencies
-pip install 'vacuity[verify]'        # adds pytest for the mutation pass
+git clone https://github.com/cndoin/vacuity && cd vacuity
+pip install -e .                     # scan only, zero runtime dependencies
+pip install -e '.[verify]'           # adds pytest for the mutation pass
 ```
 
 Python 3.8+. Standard library only, enforced by CI.
