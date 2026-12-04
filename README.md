@@ -196,7 +196,7 @@ Python 3.8+. Standard library only, enforced by CI.
 
 ## Every finding this tool reports, it reports on itself
 
-The suite has 46 tests, and its main job is proving the detectors can fail:
+The suite has 49 tests, and its main job is proving the detectors can fail:
 
 - **each detector is tested against a fixture that must be flagged and one that
   must not.** A detector that fires on everything is as useless as one that fires
