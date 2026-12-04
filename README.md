@@ -35,6 +35,7 @@ vacuity scan .
 ```
 
 > Not on PyPI yet, so `pip install vacuity` does not work. Use one of the two forms above.
+> Publishing it is a manual, version-confirmed step — see [RELEASING.md](RELEASING.md).
 
 ---
 
