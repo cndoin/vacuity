@@ -216,6 +216,19 @@ vacuity verify . --target tests --max-per-file 5
 vacuity verify . --timeout 120 --all-py   # include files no test imports
 ```
 
+By default candidate selection follows a static local import graph from the
+chosen `--target` test directory or file (a pytest node ID uses its containing
+file). It follows package initializers, relative imports, re-exports and simple
+literal dynamic imports, including conventional src-layout packages and
+ancestor conftests. It is a conservative approximation, not runtime coverage:
+conditional imports and duplicate module names can retain extra candidates,
+and custom import mechanisms may not be visible. Undecidable import scopes keep
+all candidate source files, and `--all-py` explicitly disables pruning.
+Conventional top-level `tests/`, `test/` and `specs/` trees (including their
+helpers and fixtures) remain fixed while their imports are followed. For
+custom pytest collectors or colocated tests, specify the test file/node ID
+explicitly so it is not treated as a source file.
+
 Exit codes: `0` clean, `1` findings worth failing on, `2` could not run.
 
 Before changing any source, `verify` runs the unmodified suite against the same

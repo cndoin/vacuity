@@ -104,18 +104,28 @@ def _cmd_verify_locked(args, root, journal) -> int:
         _emit("  or use:      vacuity scan   (no dependencies, no execution)")
         return 2
 
-    # discover candidate source files
+    target = args.target or "tests"
+    explicit_target = runner.target_path(root, target)
+    # Discover both source candidates and local Python files that may form
+    # import chains from the selected test target.
     sources = []
+    python_paths = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in astscan.DEFAULT_EXCLUDE]
         for name in sorted(filenames):
             if not name.endswith(".py"):
                 continue
-            if astscan._looks_like_test_file(name):
-                continue
-            if name == "conftest.py":
-                continue
             path = os.path.join(dirpath, name)
+            python_paths.append(path)
+            relative = os.path.relpath(path, root).split(os.sep, 1)
+            test_support = (len(relative) == 2 and
+                            os.path.normcase(relative[0]) in ("tests", "test", "specs"))
+            # Helpers/fixtures under a conventional top-level test tree are
+            # part of the oracle, not production mutants. Keep them in the
+            # import graph so their production dependencies are still found.
+            if (test_support or astscan._looks_like_test_file(name) or
+                    os.path.normcase(path) == os.path.normcase(explicit_target)):
+                continue
             try:
                 journal.validate_source_path(path)
             except (OSError, ValueError) as exc:
@@ -127,32 +137,30 @@ def _cmd_verify_locked(args, root, journal) -> int:
         _emit("no non-test python files under " + root)
         return 2
 
-    # Only mutate code the tests actually import. A helper script nobody imports
-    # has no tests by construction, and reporting it as an untested survivor is
-    # noise that hides the real findings.
-    reachable = []
-    skipped_unimported = []
-    for path in sources:
-        imported = runner.tests_import_module(root, path)
-        if imported is False and not args.all_py:
-            skipped_unimported.append(os.path.relpath(path, root))
-            continue
-        reachable.append(path)
-    sources = reachable
-
-    if skipped_unimported:
-        _emit("skipping %d file(s) that no test imports:"
-              % len(skipped_unimported))
-        for name in skipped_unimported:
-            _emit("  " + name)
-        _emit("  (pass --all-py to mutate them anyway)")
-        _emit("")
+    # Follow the selected test path's local import graph, not every test in
+    # the repository. Static analysis is an approximation; if the graph is
+    # undecidable we retain candidates instead of claiming they are unreachable.
+    if not args.all_py:
+        scope = runner.reachable_test_sources(
+            root, target, python_paths, journal.validate_source_path)
+        if scope is None:
+            _emit("static import scope is undecidable; keeping all candidate source files")
+            _emit("")
+        else:
+            skipped_unimported = [p for p in sources if p not in scope]
+            sources = [p for p in sources if p in scope]
+            if skipped_unimported:
+                _emit("skipping %d file(s) without a static import path from the selected test target:"
+                      % len(skipped_unimported))
+                for path in skipped_unimported:
+                    _emit("  " + os.path.relpath(path, root))
+                _emit("  (pass --all-py to mutate them anyway)")
+                _emit("")
 
     if not sources:
         _emit("no test-reachable source files to mutate")
         return 2
 
-    target = args.target or "tests"
     if not args.dry_run:
         # A mutant failing proves nothing if the unmodified suite already
         # fails, cannot collect tests, or times out. Run exactly the same test
@@ -387,7 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--dry-run", action="store_true")
     v.add_argument("--verbose", "-v", action="store_true")
     v.add_argument("--all-py", action="store_true",
-                   help="mutate every .py, not only files a test imports")
+                   help="mutate every candidate source .py, not only statically reachable ones")
     v.set_defaults(func=cmd_verify)
 
     e = sub.add_parser("explain", help="what each finding means")

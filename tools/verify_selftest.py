@@ -85,7 +85,7 @@ def build(root, tests_source, lib_source=LIB):
         fh.write(tests_source)
 
 
-def run_verify(root, target="tests", env_overrides=None):
+def run_verify(root, target="tests", env_overrides=None, extra_args=()):
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONPATH"] = ROOT + os.pathsep + root
@@ -96,7 +96,7 @@ def run_verify(root, target="tests", env_overrides=None):
             env[key] = value
     p = subprocess.run(
         [sys.executable, "-m", "vacuity", "verify", root,
-         "--target", target, "--timeout", "90"],
+         "--target", target, "--timeout", "90"] + list(extra_args),
         cwd=root, capture_output=True, env=env, timeout=600)
     out = p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
     return p.returncode, out
@@ -790,7 +790,93 @@ def test_probe():
             "drop a return value" in out or "invert a branch test" in out):
         failures.append("operator documentation differs from implemented families")
 
-    # ---- 12. dry run must not modify anything ----------------------------
+    # ---- 12. common package and selected-target import workflows --------
+    probe_source = "def probe():\n    return 1\n"
+    direct = "from lib import probe\ndef test_probe():\n    assert probe() == 1\n"
+    package_test = "from pkg import probe\ndef test_probe():\n    assert probe() == 1\n"
+    scope_cases = (
+        ("custom directory", {"lib.py": probe_source, "specs/test_probe.py": direct},
+         "specs"),
+        ("package re-export", {"pkg/__init__.py": "from .core import probe\n",
+                               "pkg/core.py": probe_source,
+                               "tests/test_probe.py": package_test}, "tests"),
+        ("src package re-export", {"src/pkg/__init__.py": "from .core import probe\n",
+                                   "src/pkg/core.py": probe_source,
+                                   "tests/test_probe.py": package_test}, "tests"),
+        ("narrow nodeid", {"a.py": "def probe_a():\n    return 1\n",
+                           "b.py": "def probe_b():\n    return 1\n",
+                           "tests/test_a.py": "# from b import probe_b\n"
+                                              "from a import probe_a\n"
+                                              "def test_a():\n    assert probe_a() == 1\n",
+                           "tests/test_b.py": "from b import probe_b\n"
+                                              "def test_b():\n    assert probe_b() == 1\n"},
+         "tests/test_a.py::test_a"),
+        ("literal dynamic alias", {"lib.py": probe_source,
+                                   "tests/test_probe.py":
+                                   "from importlib import import_module as load\n"
+                                   "def test_probe():\n    assert load('lib').probe() == 1\n"},
+         "tests"),
+        ("unknown dynamic fallback", {"lib.py": probe_source,
+                                      "tests/test_probe.py":
+                                      "import importlib\nmodule = 'lib'\n"
+                                      "def test_probe():\n"
+                                      "    assert importlib.import_module(module).probe() == 1\n"},
+         "tests"),
+        ("explicit unconventional test file", {"lib.py": probe_source, "check.py": direct},
+         "check.py::test_probe"),
+        ("test oracle helper", {"lib.py": probe_source,
+                                "tests/helpers.py": "from lib import probe\n"
+                                                    "def expected():\n    return 1\n",
+                                "tests/test_probe.py": "from helpers import probe, expected\n"
+                                                       "def test_probe():\n"
+                                                       "    assert probe() == expected()\n"},
+         "tests"),
+        ("ancestor conftest", {"lib.py": probe_source,
+                               "conftest.py": "import pytest\nfrom lib import probe\n"
+                                              "@pytest.fixture\ndef value():\n    return probe()\n",
+                               "specs/test_fixture.py":
+                               "def test_fixture(value):\n    assert value == 1\n"},
+         "specs"),
+    )
+    for label, files, target in scope_cases:
+        with tempfile.TemporaryDirectory() as fixture:
+            for name, source in files.items():
+                path = os.path.join(fixture, name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with io.open(path, "wb") as fh:
+                    fh.write(source.encode("utf-8"))
+            env = {"PYTHONPATH": ROOT + os.pathsep + fixture + os.pathsep +
+                                 os.path.join(fixture, "src"),
+                   "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+            code, out = run_verify(fixture, target=target, env_overrides=env)
+            print("=== selected import scope %s ===" % label)
+            print(out)
+            if code != 0 or "1 mutation(s), 1 caught, 0 survived, 0 inconclusive" not in out:
+                failures.append("selected import scope missed tested code: " + out)
+            if label == "unknown dynamic fallback" and "static import scope is undecidable" not in out:
+                failures.append("unknown import scope was silently pruned")
+            if label == "test oracle helper":
+                code, out = run_verify(fixture, target=target, env_overrides=env,
+                                       extra_args=["--all-py"])
+                print("=== all-py still keeps test oracle fixed ===")
+                print(out)
+                if code != 0 or "1 mutation(s), 1 caught, 0 survived" not in out:
+                    failures.append("all-py mutated test oracle: " + out)
+            if label == "narrow nodeid":
+                code, out = run_verify(fixture, target=target, env_overrides=env,
+                                       extra_args=["--all-py"])
+                print("=== explicit all-py overrides selected scope ===")
+                print(out)
+                if code != 1 or "2 mutation(s), 1 caught, 1 survived" not in out:
+                    failures.append("all-py override no longer includes unrelated source: " + out)
+            for name, source in files.items():
+                with io.open(os.path.join(fixture, name), "rb") as fh:
+                    if fh.read() != source.encode("utf-8"):
+                        failures.append("selected scope fixture source changed: " + name)
+            if os.path.exists(os.path.join(fixture, ".vacuity-journal.json")):
+                failures.append("selected scope fixture retained a journal")
+
+    # ---- 13. dry run must not modify anything ----------------------------
     dry = tempfile.mkdtemp()
     try:
         # A red suite must still be able to inspect the planned mutations.

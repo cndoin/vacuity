@@ -39,7 +39,7 @@ import sys
 import tempfile
 import time
 import tokenize
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 JOURNAL_NAME = ".vacuity-journal.json"
 LOCK_NAME = ".vacuity.lock"
@@ -737,64 +737,207 @@ def run_test_target(target: str, cwd: str, timeout: float = 120.0,
     return TestResult(code, time.time() - started, text)
 
 
+def target_path(root: str, target: str) -> str:
+    """The filesystem component of a pytest path or node ID."""
+    return os.path.abspath(os.path.join(root, target.split("::", 1)[0]))
+
+
+def _selected_tests(root: str, target: str, paths: Sequence[str]) -> Optional[Set[str]]:
+    from .astscan import _looks_like_test_file
+    selected = target_path(root, target)
+    if not Journal._within(root, selected):
+        return None
+    known = {os.path.normcase(p): p for p in paths}
+    if os.path.isfile(selected):
+        selected_file = known.get(os.path.normcase(selected))
+        if selected_file is None:
+            return None
+        seeds = {selected_file}
+        directory = os.path.dirname(selected)
+    elif os.path.isdir(selected):
+        seeds = {p for p in paths if Journal._within(selected, p) and
+                 _looks_like_test_file(os.path.basename(p))}
+        # A custom pytest collector may collect names we do not recognize.
+        if not any(os.path.basename(p) != "conftest.py" for p in seeds):
+            return None
+        directory = selected
+    else:
+        return None
+    # Pytest loads conftest.py in ancestors of the selected test path, not
+    # arbitrary test files in sibling directories.
+    while Journal._within(root, directory):
+        conftest = known.get(os.path.normcase(os.path.join(directory, "conftest.py")))
+        if conftest is not None:
+            seeds.add(conftest)
+        if os.path.normcase(directory) == os.path.normcase(root):
+            break
+        directory = os.path.dirname(directory)
+    return seeds
+
+
+def reachable_test_sources(root: str, target: str, paths: Sequence[str],
+                           validate_path) -> Optional[Set[str]]:
+    """Conservative static local-import closure from the chosen pytest target.
+
+    This is not a runtime coverage map. Follow absolute and relative AST imports,
+    package initializers, re-exports and literal dynamic imports. Unknown target
+    paths, unreadable modules or recognizable unresolved dynamic loading return
+    None; the CLI then does not prune candidate sources. No pytest plugin or
+    modification of the test invocation is required.
+    """
+    seeds = _selected_tests(root, target, paths)
+    if not seeds:
+        return None
+
+    aliases: Dict[str, Set[str]] = {}
+    packages: Dict[str, List[str]] = {}
+    root_name = os.path.basename(root)
+    # When the selected root is itself an importable package, preserve that
+    # context as well as conventional repository/src-layout suffix aliases.
+    root_package = (root_name.isidentifier() and any(
+        os.path.normcase(p) == os.path.normcase(os.path.join(root, "__init__.py"))
+        for p in paths))
+    for path in paths:
+        parts = os.path.relpath(path, root).split(os.sep)
+        parts[-1] = os.path.splitext(parts[-1])[0]
+        package = parts[:-1]
+        module = package if parts[-1] == "__init__" else parts
+        packages[path] = ([root_name] + package) if root_package else package
+        if root_package:
+            module = [root_name] + module
+        # Suffix aliases cover src/package/module.py and pytest's common
+        # test-directory import paths. Ambiguous local names are all retained.
+        for i in range(len(module)):
+            aliases.setdefault(".".join(module[i:]), set()).add(path)
+
+    pending = list(seeds)
+    seen: Set[str] = set()
+
+    def add_import(name):
+        if not name:
+            return
+        parts = name.split(".")
+        # Importing pkg.mod also executes pkg/__init__.py when present.
+        for i in range(1, len(parts) + 1):
+            pending.extend(aliases.get(".".join(parts[:i]), ()))
+
+    def literal_string(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            validate_path(path)
+            _, source, _ = read_source(path)
+            tree = ast.parse(source)
+        except (OSError, SyntaxError, LookupError, ValueError):
+            return None
+        dynamic_names = {"__import__": "builtin", "import_module": "importlib"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+                dynamic_names.update({a.asname or a.name: "importlib" for a in node.names
+                                      if a.name == "import_module"})
+            if isinstance(node, ast.ImportFrom) and node.module == "builtins":
+                dynamic_names.update({a.asname or a.name: "builtin" for a in node.names
+                                      if a.name == "__import__"})
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    add_import(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    package = packages[path]
+                    if node.level > len(package):
+                        return None
+                    prefix = package[:len(package) - node.level + 1]
+                    base = ".".join(prefix + ([base] if base else []))
+                add_import(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        add_import(base + "." + alias.name if base else alias.name)
+            elif isinstance(node, ast.Call):
+                func = node.func
+                name = (func.id if isinstance(func, ast.Name) else
+                        func.attr if isinstance(func, ast.Attribute) else "")
+                if name in dynamic_names:
+                    if (dynamic_names[name] == "builtin" and
+                            (len(node.args) > 1 or any(kw.arg != "name" for kw in node.keywords))):
+                        # __import__ can load additional fromlist modules or use
+                        # a relative level/globals; these are not assumed static.
+                        return None
+                    arg = node.args[0] if node.args else next(
+                        (kw.value for kw in node.keywords if kw.arg == "name"), None)
+                    module = literal_string(arg)
+                    if not module:
+                        return None
+                    if module.startswith("."):
+                        # For import_module('.mod', 'pkg'), both operands must
+                        # be literal. Other computed package contexts are unknown.
+                        package_arg = node.args[1] if len(node.args) > 1 else next(
+                            (kw.value for kw in node.keywords if kw.arg == "package"), None)
+                        package = literal_string(package_arg)
+                        level = len(module) - len(module.lstrip("."))
+                        if not package or level > len(package.split(".")):
+                            return None
+                        prefix = package.split(".")[:len(package.split(".")) - level + 1]
+                        module = ".".join(prefix + ([module[level:]] if module[level:] else []))
+                    add_import(module)
+                elif name in ("exec", "eval", "run_module", "run_path",
+                              "spec_from_file_location"):
+                    return None
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
+                    try:
+                        plugins = ast.literal_eval(node.value)
+                    except (SyntaxError, ValueError, TypeError):
+                        return None
+                    if isinstance(plugins, str):
+                        plugins = [plugins]
+                    if not isinstance(plugins, (list, tuple)) or not all(
+                            isinstance(plugin, str) for plugin in plugins):
+                        return None
+                    for plugin in plugins:
+                        add_import(plugin)
+    return seen
+
+
 def tests_import_module(root: str, module_path: str,
                         test_dirs=("tests", "test")) -> Optional[bool]:
-    """Does any test file import the given module?
+    """Compatibility helper for conventional test directories.
 
-    This exists because the first version of `verify` mutating every python file
-    and calling every survivor "your tests did not notice" was crying wolf. A
-    script in tools/ that no test imports has no tests, and reporting that as a
-    weakness in the suite is both wrong and useless -- it buries the real finding.
-
-    Returns True if imported, False if clearly not, None if undecidable.
+    The CLI computes the graph once for the actual selected target instead.
     """
-    try:
-        rel = os.path.relpath(module_path, root)
-    except ValueError:
+    from .astscan import DEFAULT_EXCLUDE
+    root = os.path.abspath(root)
+    module_path = os.path.abspath(module_path)
+    stem = os.path.splitext(os.path.basename(module_path))[0]
+    if (not Journal._within(root, module_path) or
+            stem in ("__init__", "__main__", "conftest", "setup", "noxfile") or
+            stem.startswith("test_") or stem.endswith("_test")):
         return None
-    if rel.startswith(".."):
-        return None
-
-    stem = os.path.splitext(os.path.basename(rel))[0]
-    if stem in ("__init__", "__main__", "conftest", "setup", "noxfile"):
-        return None
-    if stem.startswith("test_") or stem.endswith("_test"):
-        return None
-
-    # the importable names: `pkg.mod` and `mod`
-    parts = os.path.splitext(rel)[0].replace(os.sep, ".").split(".")
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    dotted = ".".join(parts) if parts else stem
-    candidates = {stem, dotted}
-    if len(parts) > 1:
-        candidates.add(".".join(parts[-2:]))
-
-    for d in test_dirs:
-        base = os.path.join(root, d)
-        if not os.path.isdir(base):
+    paths = []
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in DEFAULT_EXCLUDE]
+        paths.extend(os.path.join(directory, name) for name in files if name.endswith(".py"))
+    reachable: Set[str] = set()
+    found = False
+    for target in test_dirs:
+        if not os.path.exists(target_path(root, target)):
             continue
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [x for x in dirnames if x not in ("__pycache__",)]
-            for name in filenames:
-                if not name.endswith(".py"):
-                    continue
-                try:
-                    with io.open(os.path.join(dirpath, name), "r",
-                                 encoding="utf-8", errors="replace") as fh:
-                        text = fh.read()
-                except (IOError, OSError):
-                    continue
-                for cand in candidates:
-                    if ("import " + cand) in text or ("from " + cand) in text:
-                        return True
-                    # `from pkg import mod`
-                    if "." in cand:
-                        prefix, _, leaf = cand.rpartition(".")
-                        if ("from " + prefix) in text and \
-                                re.search(r"\b" + re.escape(leaf) + r"\b", text):
-                            return True
-    return False
+        found = True
+        result = reachable_test_sources(root, target, paths, Journal(root).validate_source_path)
+        if result is None:
+            return None
+        reachable.update(result)
+    return module_path in reachable if found else None
 
 
 def pytest_available(python: Optional[str] = None) -> bool:

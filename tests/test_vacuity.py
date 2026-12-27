@@ -377,6 +377,68 @@ class TestMutationOutcomes(unittest.TestCase):
                 self.assertEqual(code == 0, result.passed)
 
 
+class TestSelectedImportReachability(unittest.TestCase):
+    def scope(self, files, target):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, source in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(source.encode("utf-8"))
+            result = runner.reachable_test_sources(
+                directory, target, [str(root / name) for name in files],
+                runner.Journal(root).validate_source_path)
+            if result is None:
+                return None
+            return {Path(path).relative_to(root).as_posix() for path in result}
+
+    def test_transitive_relative_imports_and_reexports(self):
+        files = {
+            "src/pkg/__init__.py": "from .sub import probe\n",
+            "src/pkg/sub/__init__.py": "from .core import probe\n",
+            "src/pkg/sub/core.py": "from ..util import value\ndef probe():\n    return value()\n",
+            "src/pkg/util.py": "def value():\n    return 1\n",
+            "noise.py": "def unrelated():\n    return 2\n",
+            "specs/test_api.py": "# import noise\nfrom pkg import probe\n",
+        }
+        self.assertEqual(set(files) - {"noise.py"}, self.scope(files, "specs"))
+
+    def test_selected_nodeid_uses_ancestors_not_sibling_test_files(self):
+        files = {
+            "conftest.py": "from fixture_helper import value\n",
+            "fixture_helper.py": "def value():\n    return 1\n",
+            "tests/sub/conftest.py": "pytest_plugins = ['local_plugin']\n",
+            "local_plugin.py": "from support import helper\n",
+            "support.py": "def helper():\n    return 1\n",
+            "tests/sub/test_chosen.py": "from chosen import probe\n",
+            "chosen.py": "def probe():\n    return 1\n",
+            "tests/test_other.py": "from other import probe\n",
+            "other.py": "def probe():\n    return 1\n",
+        }
+        self.assertEqual(set(files) - {"tests/test_other.py", "other.py"},
+                         self.scope(files, "tests/sub/test_chosen.py::test_one"))
+
+    def test_literal_dynamic_alias_and_unresolved_dynamic_fallback(self):
+        files = {"lib.py": "def probe():\n    return 1\n",
+                 "test_custom.py": "from importlib import import_module as load\n"
+                                   "probe = load('lib').probe\n"}
+        self.assertEqual(set(files), self.scope(files, "test_custom.py"))
+        files["test_custom.py"] = "import importlib\nname = 'lib'\nimportlib.import_module(name)\n"
+        self.assertIsNone(self.scope(files, "test_custom.py"))
+        files["test_custom.py"] = "__import__('pkg', fromlist=['core'])\n"
+        self.assertIsNone(self.scope(files, "test_custom.py"))
+
+    def test_missing_or_custom_unknown_directory_does_not_prove_unreachability(self):
+        files = {"lib.py": "def probe():\n    return 1\n",
+                 "specs/check.py": "from lib import probe\n"}
+        self.assertIsNone(self.scope(files, "does-not-exist"))
+        self.assertIsNone(self.scope(files, "specs"))
+        self.assertEqual(set(files), self.scope(files, "specs/check.py::test_probe"))
+
+
+
 class TestProcessCleanup(unittest.TestCase):
     """Ensure cleanup waits for our own Popen child, including repeated Ctrl-C."""
 
