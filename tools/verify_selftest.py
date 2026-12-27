@@ -202,8 +202,8 @@ def main():
         if code != 0:
             failures.append("good suite: expected exit 0, got %d" % code)
         # the source must be byte-identical afterwards
-        with io.open(os.path.join(good, "lib.py"), "r", encoding="utf-8") as fh:
-            if fh.read() != LIB:
+        with io.open(os.path.join(good, "lib.py"), "rb") as fh:
+            if fh.read() != LIB.encode("utf-8"):
                 failures.append("verify did not restore lib.py byte-for-byte")
         if os.path.exists(os.path.join(good, ".vacuity-journal.json")):
             failures.append("verify left a journal file behind")
@@ -309,7 +309,50 @@ if probe()[0] == 1:
         finally:
             shutil.rmtree(cached, ignore_errors=True)
 
-    # ---- 6. dry run must not modify anything ----------------------------
+    # ---- 6. exact bytes even with CRLF, BOM or Latin-1 -------------------
+    for label, original in (
+        ("LF", b"def probe():\n    return 1\n"),
+        ("CRLF", b"def probe():\r\n    return 1\r\n"),
+        ("UTF8-BOM", b"\xef\xbb\xbfdef probe():\r\n    return 1\r\n"),
+        ("Latin1", b"# coding: latin-1\r\ndef probe():\r\n"
+                   b"    caf\xe9 = 'ok'; return 1\r\n"),
+    ):
+        with tempfile.TemporaryDirectory() as fixture:
+            build(fixture, "from lib import probe\ndef test_probe():\n"
+                           "    assert probe() == 1\n")
+            path = os.path.join(fixture, "lib.py")
+            with io.open(path, "wb") as fh:
+                fh.write(original)
+            code, out = run_verify(fixture)
+            print("=== byte-exact source %s ===" % label)
+            print(out)
+            with io.open(path, "rb") as fh:
+                restored = fh.read()
+            if (code != 0 or "1 mutation(s), 1 caught" not in out or
+                    restored != original or
+                    os.path.exists(os.path.join(fixture, ".vacuity-journal.json"))):
+                failures.append("source %s was not mutated and restored safely: %s" %
+                                (label, out))
+
+    # A valid but unsupported encoding must be rejected without rewriting it.
+    with tempfile.TemporaryDirectory() as fixture:
+        build(fixture, "from lib import probe\ndef test_probe():\n"
+                       "    assert probe() == 1\n")
+        path = os.path.join(fixture, "lib.py")
+        original = b"# coding: cp1252\r\ndef probe():\r\n    return 1\r\n"
+        with io.open(path, "wb") as fh:
+            fh.write(original)
+        code, out = run_verify(fixture)
+        print("=== unsupported source encoding ===")
+        print(out)
+        with io.open(path, "rb") as fh:
+            restored = fh.read()
+        if (code != 2 or "unsupported source encoding" not in out or
+                "% caught" in out or restored != original or
+                os.path.exists(os.path.join(fixture, ".vacuity-journal.json"))):
+            failures.append("unsupported source was not safely skipped: " + out)
+
+    # ---- 7. dry run must not modify anything ----------------------------
     dry = tempfile.mkdtemp()
     try:
         # A red suite must still be able to inspect the planned mutations.

@@ -22,6 +22,9 @@ Safety, because this rewrites source files:
 from __future__ import annotations
 
 import ast
+import base64
+import binascii
+import codecs
 import hashlib
 import io
 import json
@@ -32,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 JOURNAL_NAME = ".vacuity-journal.json"
@@ -167,6 +171,28 @@ def _op_symbol(op) -> str:
     return "?"
 
 
+def read_source(path: str) -> Tuple[bytes, str, str]:
+    """Decode a safe subset of Python source encodings without translating newlines."""
+    with io.open(path, "rb") as fh:
+        raw = fh.read()
+    # Normalize only the header reader, not the source to be mutated, so
+    # detect_encoding also recognizes coding cookies in bare-CR files.
+    header = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(header).readline)
+    if codecs.lookup(encoding).name not in ("utf-8", "utf-8-sig", "ascii", "iso8859-1"):
+        raise ValueError("unsupported source encoding: " + encoding)
+    source = raw.decode(encoding)
+    if source.encode(encoding) != raw:
+        raise ValueError("source encoding cannot round-trip original bytes")
+    return raw, source, encoding
+
+
+def _source_lines(source: str) -> List[str]:
+    # Python line numbers count CR, LF, and CRLF, not Unicode line separators
+    # inside a literal. Preserve every line ending in the rewritten source.
+    return re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", source)
+
+
 def mutations_for_source(source: str) -> List[Mutation]:
     try:
         tree = ast.parse(source)
@@ -177,11 +203,14 @@ def mutations_for_source(source: str) -> List[Mutation]:
     mutator.visit(tree)
 
     out = []
-    lines = source.splitlines(True)
+    lines = _source_lines(source)
     for kind, lineno, col, before, after in mutator.found:
         if not (1 <= lineno <= len(lines)):
             continue
         line = lines[lineno - 1]
+        # AST columns are UTF-8 byte offsets, even when the original file is
+        # Latin-1. Convert them to indices into the decoded source string.
+        col = len(line.encode("utf-8")[:col].decode("utf-8"))
         # only mutate if the token is actually at/near that column, so a stale
         # coordinate cannot rewrite an unrelated part of the line
         window = line[col:col + 40] if col < len(line) else ""
@@ -196,7 +225,7 @@ def mutations_for_source(source: str) -> List[Mutation]:
 
 
 def apply_mutation(source: str, mutation: Mutation) -> str:
-    lines = source.splitlines(True)
+    lines = _source_lines(source)
     idx = mutation.lineno - 1
     line = lines[idx]
     head, tail = line[:mutation.col], line[mutation.col:]
@@ -227,7 +256,7 @@ class Journal(object):
         try:
             with io.open(self.path, "r", encoding="utf-8") as fh:
                 return json.load(fh)
-        except (IOError, OSError, ValueError):
+        except FileNotFoundError:
             return {}
 
     def save(self, data: dict) -> None:
@@ -238,12 +267,16 @@ class Journal(object):
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
 
-    def record(self, path: str, original: str) -> None:
+    def record(self, path: str, original) -> None:
         data = self.load()
         if path not in data:
+            # Retain the old text-call API; new verification always passes
+            # the original bytes read from disk, never re-encoded text.
+            if isinstance(original, str):
+                original = original.encode("utf-8")
             data[path] = {
-                "text": original,
-                "sha256": hashlib.sha256(original.encode("utf-8")).hexdigest(),
+                "bytes_b64": base64.b64encode(original).decode("ascii"),
+                "sha256": hashlib.sha256(original).hexdigest(),
             }
             self.save(data)
 
@@ -263,27 +296,58 @@ class Journal(object):
     def clear(self) -> None:
         try:
             os.remove(self.path)
-        except OSError:
+        except FileNotFoundError:
             pass
 
     def restore_pending(self) -> List[str]:
         """Put back any file a previous run failed to restore."""
         data = self.load()
-        restored = []
+        if not isinstance(data, dict):
+            raise ValueError("invalid recovery journal")
+        validated = []
+        # Validate all original bytes before changing even one file. A corrupt
+        # or incomplete journal must remain on disk for manual recovery.
         for path, entry in data.items():
-            text = entry.get("text")
-            if text is None:
-                continue
+            if not isinstance(entry, dict):
+                raise ValueError("invalid journal entry: " + path)
             try:
-                with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
+                if "bytes_b64" in entry:
+                    original = base64.b64decode(entry["bytes_b64"], validate=True)
+                elif isinstance(entry.get("text"), str):
+                    # Legacy journals held UTF-8 text, which may already have
+                    # lost original line endings before it was recorded.
+                    original = entry["text"].encode("utf-8")
+                else:
+                    raise ValueError("missing original bytes")
+            except (ValueError, TypeError, binascii.Error) as exc:
+                raise ValueError("invalid journal original: " + path) from exc
+            if hashlib.sha256(original).hexdigest() != entry.get("sha256"):
+                raise ValueError("journal checksum mismatch: " + path)
+            validated.append((path, original, "bytes_b64" not in entry))
+
+        restored = []
+        for path, original, legacy in validated:
+            try:
+                with io.open(path, "rb") as fh:
                     current = fh.read()
-            except (IOError, OSError):
+            except FileNotFoundError:
                 current = None
-            if current != text:
-                with io.open(path, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(text)
+            if legacy and current is not None:
+                # Old journals normalized newlines while reading. If the
+                # original text is already present, keep the actual bytes;
+                # the legacy checksum cannot establish the prior line endings.
+                if current.replace(b"\r\n", b"\n").replace(b"\r", b"\n") == original:
+                    continue
+            if current != original:
+                with io.open(path, "wb") as fh:
+                    fh.write(original)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                with io.open(path, "rb") as fh:
+                    if fh.read() != original:
+                        raise OSError("journal restore verification failed: " + path)
                 restored.append(path)
-        if restored:
+        if data:
             self.clear()
         return restored
 

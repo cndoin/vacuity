@@ -152,11 +152,18 @@ practically worthless, and it buried the real findings.
 `verify` rewrites your source files. That is a serious thing for a tool to do, so:
 
 - every mutation is **journalled to disk and fsynced before it is applied**
-- the original bytes are hashed, and compared before restoring
+- original bytes (including CRLF, LF, UTF-8 BOM and Latin-1) are preserved,
+  hashed and verified when recovering; invalid journals are retained
+- unsupported or non-round-tripping encodings are skipped with an incomplete
+  verification result instead of replacing characters or rewriting source
 - a timeout, crash, or Ctrl-C restores before propagating
 - a killed run leaves a journal; the next run restores from it before doing
   anything else
-- `--dry-run` lists what would be mutated and touches nothing
+- `--dry-run` lists what would be mutated without applying new mutations
+  (pending recovery still runs first)
+
+Old text-only journals remain readable, but cannot recover original bytes
+already lost by older versions' newline/encoding conversion.
 
 The journal mechanism exists because I wrote a mutation tool that got killed
 mid-run and left a source file corrupted. That is a real failure mode, not a

@@ -79,7 +79,11 @@ def cmd_verify(args) -> int:
     root = os.path.abspath(args.path)
     journal = runner.Journal(root)
 
-    restored = journal.restore_pending()
+    try:
+        restored = journal.restore_pending()
+    except (OSError, ValueError) as exc:
+        _emit("could not recover source from journal; journal retained: " + str(exc))
+        return 2
     if restored:
         _emit("restored %d file(s) left modified by a previous run:" % len(restored))
         for p in restored:
@@ -158,16 +162,21 @@ def cmd_verify(args) -> int:
     _emit("verifying %d source file(s) under %s" % (len(sources), root))
     _emit("")
 
+    skipped_source = 0
     for path in sources:
-        with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
-            original = fh.read()
+        rel = os.path.relpath(path, root)
+        try:
+            original_bytes, original, encoding = runner.read_source(path)
+        except (OSError, SyntaxError, LookupError, ValueError) as exc:
+            _emit("  SKIPPED %s: cannot safely read source: %s" % (rel, exc))
+            skipped_source += 1
+            continue
         muts = runner.mutations_for_source(original)
         if not muts:
             continue
         if args.max_per_file:
             muts = muts[:args.max_per_file]
 
-        rel = os.path.relpath(path, root)
         survived = []
         attempted_file = 0
         for mut in muts:
@@ -181,15 +190,20 @@ def cmd_verify(args) -> int:
                 continue
 
             # journal BEFORE writing
-            journal.record(path, original)
+            journal.record(path, original_bytes)
             try:
-                with io.open(path, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(mutated)
+                with io.open(path, "wb") as fh:
+                    fh.write(mutated.encode(encoding))
                 res = runner.run_test_target(target, cwd=root,
                                              timeout=args.timeout)
             finally:
-                with io.open(path, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(original)
+                with io.open(path, "wb") as fh:
+                    fh.write(original_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                with io.open(path, "rb") as fh:
+                    if fh.read() != original_bytes:
+                        raise OSError("source restore verification failed: " + path)
 
             total += 1
             attempted_file += 1
@@ -227,7 +241,7 @@ def cmd_verify(args) -> int:
     if args.dry_run:
         _emit("")
         _emit("%d mutation(s) would be applied. Nothing was modified." % total)
-        return 0
+        return 2 if skipped_source else 0
 
     _emit("")
     if total == 0:
@@ -235,13 +249,17 @@ def cmd_verify(args) -> int:
         return 2
     summary = "%d mutation(s), %d caught, %d survived, %d inconclusive" % (
         total, caught_total, survived_total, inconclusive_total)
-    if not inconclusive_total:
+    if not inconclusive_total and not skipped_source:
         summary += ", %.1f%% caught" % (100.0 * caught_total / total)
     _emit(summary)
     if survived_total:
         _emit("")
         _emit("A surviving mutation means the code changed and every test still passed.")
         _emit("Those are the lines your suite does not actually check.")
+    if skipped_source:
+        _emit("Verification incomplete: %d source file(s) could not be read safely. "
+              "No percentage reported." % skipped_source)
+        return 2
     if inconclusive_total:
         _emit("")
         _emit("Verification incomplete: an inconclusive run does not prove "
@@ -371,7 +389,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not getattr(args, "func", None):
         parser.print_help()
         return 2
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (OSError, ValueError) as exc:
+        if args.func is not cmd_verify:
+            raise
+        _emit("verification stopped: %s; any recovery journal was retained" % exc)
+        return 2
 
 
 if __name__ == "__main__":

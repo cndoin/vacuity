@@ -268,6 +268,13 @@ class TestMutationGeneration(unittest.TestCase):
         self.assertEqual(out.splitlines()[2], "    y = 7",
                          "mutated the wrong line")
 
+    def test_unicode_byte_columns_and_line_separators(self):
+        source = "def probe():\r\n    名 = 'x\u2028y'; return 1\r\n"
+        mutations = runner.mutations_for_source(source)
+        self.assertEqual(1, len(mutations))
+        self.assertEqual(source.replace("return 1", "return 3"),
+                         runner.apply_mutation(source, mutations[0]))
+
     def test_module_level_constants_are_not_mutated(self):
         # a default like M_DEFAULT is overridden by every caller; reporting its
         # survivor as an untested branch is noise
@@ -341,13 +348,114 @@ class TestJournalRecovery(unittest.TestCase):
                 self.assertEqual(original, fh.read())
             self.assertFalse(os.path.exists(j.path))
 
+    def test_binary_and_legacy_journals_restore_exact_bytes(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mod.py"
+            j = runner.Journal(directory)
+            original = b"\xef\xbb\xbf# source\r\nx = 1\r\n"
+            j.record(str(path), original)
+            path.write_bytes(b"x = 3\n")
+            self.assertEqual([str(path)], j.restore_pending())
+            self.assertEqual(original, path.read_bytes())
+            self.assertFalse(os.path.exists(j.path))
+            legacy = "x = 1\n"
+            j.save({str(path): {"text": legacy, "sha256":
+                hashlib.sha256(legacy.encode("utf-8")).hexdigest()}})
+            self.assertEqual([str(path)], j.restore_pending())
+            self.assertEqual(legacy.encode("utf-8"), path.read_bytes())
+            # A legacy record has only normalized text. Do not destroy an
+            # already-restored file just because its actual line ending differs.
+            j.save({str(path): {"text": legacy, "sha256":
+                hashlib.sha256(legacy.encode("utf-8")).hexdigest()}})
+            path.write_bytes(b"x = 1\r\n")
+            self.assertEqual([], j.restore_pending())
+            self.assertEqual(b"x = 1\r\n", path.read_bytes())
+
+    def test_invalid_journal_never_changes_files_or_disappears(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mod.py"
+            path.write_bytes(b"x = 3\r\n")
+            j = runner.Journal(directory)
+            j.record(str(path), b"x = 1\r\n")
+            data = j.load()
+            data[str(path)]["sha256"] = "bad hash"
+            j.save(data)
+            with self.assertRaises(ValueError):
+                j.restore_pending()
+            self.assertEqual(b"x = 3\r\n", path.read_bytes())
+            self.assertEqual(data, j.load())
+            Path(j.path).write_bytes(b"{invalid json")
+            with self.assertRaises(ValueError):
+                j.restore_pending()
+            self.assertEqual(b"{invalid json", Path(j.path).read_bytes())
+
+    def test_restore_error_retains_journal(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mod.py"
+            j = runner.Journal(directory)
+            j.record(str(path), b"x = 1\r\n")
+            path.write_bytes(b"x = 3\r\n")
+            import io
+            real_open = io.open
+            def selective_open(name, mode, *args, **kwargs):
+                if name == str(path) and mode == "wb":
+                    raise PermissionError("simulated restore failure")
+                return real_open(name, mode, *args, **kwargs)
+            with patch("vacuity.runner.io.open", side_effect=selective_open):
+                with self.assertRaises(PermissionError):
+                    j.restore_pending()
+            self.assertTrue(os.path.exists(j.path))
+            self.assertEqual(b"x = 3\r\n", path.read_bytes())
+
+    def test_interrupted_mutation_restores_bytes_and_can_recover(self):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from vacuity import cli
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "lib.py"
+            original = b"\xef\xbb\xbfdef probe():\r\n    return 1\r\n"
+            path.write_bytes(original)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_lib.py").write_text("from lib import probe")
+            results = iter((runner.TestResult(0, 0, ""), KeyboardInterrupt()))
+            def interrupted(*args, **kwargs):
+                item = next(results)
+                if isinstance(item, KeyboardInterrupt):
+                    self.assertEqual(original.replace(b"return 1", b"return 3"),
+                                     path.read_bytes())
+                    raise item
+                return item
+            args = cli.build_parser().parse_args(["verify", directory])
+            with patch("vacuity.runner.pytest_available", return_value=True), \
+                    patch("vacuity.runner.run_test_target", side_effect=interrupted), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(KeyboardInterrupt):
+                    cli.cmd_verify(args)
+            self.assertEqual(original, path.read_bytes())
+            j = runner.Journal(directory)
+            self.assertTrue(os.path.exists(j.path))
+            self.assertEqual([], j.restore_pending())
+            self.assertFalse(os.path.exists(j.path))
+
     def test_journal_leaves_untouched_file_alone(self):
         import tempfile
         import io
         d = tempfile.mkdtemp()
         try:
             path = os.path.join(d, "ok.py")
-            with io.open(path, "w", encoding="utf-8") as fh:
+            with io.open(path, "w", encoding="utf-8", newline="") as fh:
                 fh.write("a = 1\n")
             j = runner.Journal(d)
             j.record(path, "a = 1\n")
