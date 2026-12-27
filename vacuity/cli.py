@@ -255,7 +255,7 @@ def _cmd_verify_locked(args, root, journal) -> int:
 
     if args.dry_run:
         _emit("")
-        _emit("%d mutation(s) would be applied. Nothing was modified." % total)
+        _emit("%d mutation(s) would be applied. No source mutation was applied." % total)
         return 2 if skipped_source else 0
 
     _emit("")

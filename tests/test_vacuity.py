@@ -377,6 +377,66 @@ class TestMutationOutcomes(unittest.TestCase):
                 self.assertEqual(code == 0, result.passed)
 
 
+class TestProcessCleanup(unittest.TestCase):
+    """Ensure cleanup waits for our own Popen child, including repeated Ctrl-C."""
+
+    def test_interrupt_kills_and_reaps_before_propagating(self):
+        import tempfile
+        from unittest.mock import Mock, patch, call
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [KeyboardInterrupt(), KeyboardInterrupt(), -9]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("vacuity.runner.subprocess.Popen", return_value=proc):
+                with self.assertRaises(KeyboardInterrupt):
+                    runner.run_test_target("tests", directory, timeout=1)
+        proc.kill.assert_called_once_with()
+        self.assertEqual([call(timeout=1), call(), call()], proc.wait.call_args_list)
+
+    def test_timeout_remains_inconclusive_after_kill_and_reap(self):
+        import subprocess
+        import tempfile
+        from unittest.mock import Mock, patch, call
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("pytest", 1), -9]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("vacuity.runner.subprocess.Popen", return_value=proc):
+                result = runner.run_test_target("tests", directory, timeout=1)
+        proc.kill.assert_called_once_with()
+        self.assertEqual([call(timeout=1), call()], proc.wait.call_args_list)
+        self.assertEqual(124, result.returncode)
+        self.assertEqual("inconclusive", result.outcome)
+
+    def test_child_exit_race_still_waits(self):
+        from unittest.mock import Mock
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.kill.side_effect = ProcessLookupError()
+        proc.wait.return_value = 0
+        runner._terminate_and_wait(proc)
+        proc.wait.assert_called_once_with()
+
+    def test_signalling_failure_still_waits_before_escaping(self):
+        from unittest.mock import Mock
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.kill.side_effect = PermissionError("fixture signalling failure")
+        proc.wait.return_value = 0
+        with self.assertRaises(PermissionError):
+            runner._terminate_and_wait(proc)
+        proc.wait.assert_called_once_with()
+
+    def test_already_exited_child_is_not_signalled(self):
+        from unittest.mock import Mock
+        proc = Mock()
+        proc.poll.return_value = 0
+        proc.wait.return_value = 0
+        runner._terminate_and_wait(proc)
+        proc.kill.assert_not_called()
+        proc.wait.assert_called_once_with()
+
+
 class TestJournalRecovery(unittest.TestCase):
     """A killed run must not leave source modified."""
 

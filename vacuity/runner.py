@@ -48,13 +48,11 @@ LOCK_NAME = ".vacuity.lock"
 # comparison, drop a boolean term. Deliberately NOT exhaustive -- an exhaustive
 # operator set makes the tool slow enough that nobody runs it.
 _MUTATIONS_DESC = """
-Mutation operators (first that parses and differs wins):
+Supported mutation operators (function bodies, exact tokens only):
 
-  constant   change a numeric literal          x + 1   -> x + 2
+  constant   change a numeric literal          x + 2   -> x + 3
   compare    flip a comparison operator        a < b   -> a <= b
-  boolean    negate a boolop term              a and b -> a or b
-  return     drop a return value               return x -> return None
-  branch     invert a branch test              if c:   -> if not c:
+  boolean    swap a boolean operator           a and b -> a or b
 """
 
 
@@ -657,6 +655,34 @@ class TestResult(object):
         return "inconclusive"
 
 
+def _terminate_and_wait(proc: subprocess.Popen) -> None:
+    """Stop and reap only the direct child we launched, before source recovery.
+
+    A second Ctrl-C during cleanup must not let that child continue running
+    against restored sources. Even if signalling fails, wait for the direct
+    child to finish before returning to the mutation's restoration path.
+    This does not terminate arbitrary descendant processes.
+    """
+    try:
+        while True:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                break
+            except ProcessLookupError:
+                # The child exited between polling and signalling.
+                break
+            except KeyboardInterrupt:
+                continue
+    finally:
+        while True:
+            try:
+                proc.wait()
+                break
+            except KeyboardInterrupt:
+                continue
+
+
 def run_test_target(target: str, cwd: str, timeout: float = 120.0,
                     python: Optional[str] = None) -> TestResult:
     """Run one test target, in a subprocess, capturing output to a temp file.
@@ -693,9 +719,14 @@ def run_test_target(target: str, cwd: str, timeout: float = 120.0,
                 try:
                     code = proc.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                    _terminate_and_wait(proc)
                     code = 124
+                except BaseException:
+                    # On Ctrl-C or another wait failure, do not remove the
+                    # cache, restore source, or release the project lock while
+                    # our own pytest process is still executing.
+                    _terminate_and_wait(proc)
+                    raise
         with io.open(tmp.name, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     finally:

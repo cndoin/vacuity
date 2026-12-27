@@ -21,6 +21,7 @@ import json
 import os
 import py_compile
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -670,7 +671,126 @@ def test_probe():
                     not os.path.samestat(identity, os.stat(lock_path))):
                 failures.append("OS did not release stable lock after holder termination")
 
-    # ---- 11. dry run must not modify anything ----------------------------
+    # ---- 11. the direct pytest child must stop before its interrupted CLI --
+    if os.name == "posix":
+        with tempfile.TemporaryDirectory() as fixture:
+            original = b"def probe():\r\n    return 1\r\n"
+            build(fixture, """from pathlib import Path
+import os,time
+from lib import probe
+def test_probe():
+    if probe() == 3:
+        root = Path(__file__).parents[1]
+        tmp = root / "ready.tmp"
+        tmp.write_text(str(os.getpid()))
+        tmp.replace(root / "ready")
+        until = time.monotonic() + 60
+        while not (root / "release").exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        if (root / "release").exists():
+            (root / "late").write_text("fixture child continued")
+    assert probe() == 1
+""", lib_source=original.decode("ascii"))
+            root = fixture
+            path = os.path.join(root, "lib.py")
+            ready = os.path.join(root, "ready")
+            late = os.path.join(root, "late")
+            journal_path = os.path.join(root, ".vacuity-journal.json")
+            lock_path = os.path.join(root, ".vacuity.lock")
+            env = dict(os.environ)
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONPATH"] = ROOT + os.pathsep + fixture
+            # Keep this fixture on one direct pytest process even if the
+            # developer has xdist or custom pytest options in their shell.
+            env["PYTEST_ADDOPTS"] = ""
+            env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            cmd = [sys.executable, "-m", "vacuity", "verify", fixture, "--timeout", "90"]
+            parent = subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE)
+            child_pid = None
+            try:
+                until = time.monotonic() + 120
+                while (not os.path.exists(ready) and parent.poll() is None and
+                       time.monotonic() < until):
+                    time.sleep(0.02)
+                if not os.path.exists(ready):
+                    failures.append("interrupt fixture mutant did not start")
+                else:
+                    with io.open(ready, "r", encoding="utf-8") as fh:
+                        child_pid = int(fh.read())
+                    with io.open(path, "rb") as fh:
+                        if fh.read() != original.replace(b"return 1", b"return 3"):
+                            failures.append("interrupt fixture did not see actual mutant")
+                # Signal only the CLI process launched by this fixture, never
+                # a process group or someone else's process.
+                if parent.poll() is None:
+                    parent.send_signal(signal.SIGINT)
+                stdout, stderr = parent.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                parent.kill()
+                stdout, stderr = parent.communicate()
+                failures.append("interrupted fixture did not terminate promptly")
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait()
+            out = (stdout + stderr).decode("utf-8", "replace")
+            print("=== interrupted verifier reaps direct child ===")
+            print(out)
+            child_alive = False
+            if child_pid is not None:
+                try:
+                    # Signal zero observes only our recorded fixture PID.
+                    os.kill(child_pid, 0)
+                    child_alive = True
+                except ProcessLookupError:
+                    pass
+            if child_alive:
+                failures.append("pytest child still existed when its verifier exited")
+            with io.open(path, "rb") as fh:
+                current = fh.read()
+            if (parent.returncode == 0 or child_pid is None or current != original or
+                    not os.path.exists(journal_path) or "% caught" in out):
+                failures.append("interrupt did not preserve source/journal correctly")
+            # Let an old/leaked fixture child exit naturally if there is a
+            # regression. A correctly terminated child cannot write this marker.
+            with io.open(os.path.join(root, "release"), "wb"):
+                pass
+            until = time.monotonic() + 2
+            while not os.path.exists(late) and time.monotonic() < until:
+                time.sleep(0.02)
+            if os.path.exists(late):
+                failures.append("pytest child performed work after verifier exit")
+                time.sleep(1)
+            if os.path.exists(lock_path):
+                identity = os.stat(lock_path)
+                again = subprocess.run(cmd + ["--dry-run"], cwd=root, env=env,
+                                       capture_output=True, timeout=30)
+                print("=== recovery and lock after interrupt ===")
+                print((again.stdout + again.stderr).decode("utf-8", "replace"))
+                if (again.returncode != 0 or os.path.exists(journal_path) or
+                        not os.path.samestat(identity, os.stat(lock_path))):
+                    failures.append("lock/recovery failed after interrupted run")
+            else:
+                failures.append("interrupt did not leave the persistent lock file")
+    else:
+        print("SKIP real POSIX SIGINT fixture: this platform uses mock cleanup tests")
+
+    # Verify the actual CLI help lists only implemented mutation families.
+    env = dict(os.environ, PYTHONPATH=ROOT, PYTHONIOENCODING="utf-8")
+    explained = subprocess.run([sys.executable, "-m", "vacuity", "explain",
+                                "--show-mutations"], env=env, capture_output=True,
+                               timeout=30)
+    out = (explained.stdout + explained.stderr).decode("utf-8", "replace")
+    print("=== supported mutation families ===")
+    print(out[out.find("Supported mutation operators"):])
+    if (explained.returncode != 0 or not all(x in out for x in
+            ("constant   change a numeric literal", "compare    flip a comparison operator",
+             "boolean    swap a boolean operator")) or
+            "drop a return value" in out or "invert a branch test" in out):
+        failures.append("operator documentation differs from implemented families")
+
+    # ---- 12. dry run must not modify anything ----------------------------
     dry = tempfile.mkdtemp()
     try:
         # A red suite must still be able to inspect the planned mutations.

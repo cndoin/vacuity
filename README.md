@@ -125,7 +125,7 @@ untested" rather than "what is my score".
   code and observing the test, which is `verify`, not `scan`.
 - **It does not measure coverage.** Coverage and vacuity are orthogonal. The
   `<=`→`<` findings above were on lines that were executed and covered.
-- **`verify` is not a full mutation-testing framework.** Five operators, one file
+- **`verify` is not a full mutation-testing framework.** Three operator families, one file
   at a time, no test-to-mutant mapping optimisation. It is sized for "run it on a
   package before you publish", not for a monorepo CI gate.
 
@@ -135,11 +135,9 @@ Deliberately few. An exhaustive operator set makes the tool too slow to run.
 
 | operator | example |
 |---|---|
-| `constant` | `x + 1` → `x + 2` |
+| `constant` | `x + 2` → `x + 3` |
 | `compare` | `a < b` → `a <= b` |
 | `boolean` | `a and b` → `a or b` |
-| `return` | drop a return value |
-| `branch` | invert a branch test |
 
 **Only code inside function bodies is mutated.** Module-level constants and
 function default arguments are deliberately skipped. The first version of this
@@ -175,10 +173,14 @@ that cannot be located exactly or parsed are skipped.
   original and exact intended mutant respectively. An unexpected change,
   missing file, or partial write stops verification without a score, retains
   the recovery journal, and does not overwrite the current file
-- a timeout, crash, or Ctrl-C restores before propagating if the file still
-  contains the exact expected mutant
+- on a timeout or Ctrl-C handled by the verifier, its direct pytest process is
+  terminated and reaped before the source is restored and the project lock is
+  released (if the file still contains the exact expected mutant). This does
+  not terminate arbitrary descendant processes.
 - a killed run leaves a journal; the next run restores an exact known mutant
-  before doing anything else and refuses a conflicting edit
+  before doing anything else and refuses a conflicting edit. Hard-killing the
+  verifier itself can bypass child cleanup; ensure its test subprocesses have
+  stopped before starting recovery.
 - `--dry-run` lists what would be mutated without applying new mutations
   (pending recovery still runs first)
 
