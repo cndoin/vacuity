@@ -134,6 +134,21 @@ def cmd_verify(args) -> int:
         _emit("no test-reachable source files to mutate")
         return 2
 
+    target = args.target or "tests"
+    if not args.dry_run:
+        # A mutant failing proves nothing if the unmodified suite already
+        # fails, cannot collect tests, or times out. Run exactly the same test
+        # target as each mutant before journalling or rewriting any source.
+        baseline = runner.run_test_target(target, cwd=root,
+                                          timeout=args.timeout)
+        if not baseline.passed:
+            _emit("baseline tests did not pass (exit %d); no mutations applied."
+                  % baseline.returncode)
+            if baseline.output.strip():
+                _emit(baseline.output.rstrip())
+            _emit("Fix the baseline test target before running verify.")
+            return 2
+
     total = 0
     survived_total = 0
     results = []
@@ -167,7 +182,7 @@ def cmd_verify(args) -> int:
             try:
                 with io.open(path, "w", encoding="utf-8", newline="") as fh:
                     fh.write(mutated)
-                res = runner.run_test_target(args.target or "tests", cwd=root,
+                res = runner.run_test_target(target, cwd=root,
                                              timeout=args.timeout)
             finally:
                 with io.open(path, "w", encoding="utf-8", newline="") as fh:

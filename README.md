@@ -179,6 +179,12 @@ vacuity verify . --timeout 120 --all-py   # include files no test imports
 
 Exit codes: `0` clean, `1` findings worth failing on, `2` could not run.
 
+Before changing any source, `verify` runs the unmodified suite against the same
+pytest target and timeout used for mutations. An already failing suite, a target
+with no collected tests, or a timeout stops verification with exit `2` and no
+mutation score. Otherwise an unrelated pre-existing failure could make every
+mutation look caught. `--dry-run` does not run this baseline.
+
 In CI:
 
 ```yaml

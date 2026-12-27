@@ -48,6 +48,11 @@ def test_adult_boundary():
     assert is_adult(17) is False
 '''
 
+# A red baseline cannot prove anything about a mutant's test result.
+BROKEN_TESTS = "from lib import add\n\n" \
+               "def test_already_broken():\n" \
+               "    assert add(2, 3) == 99\n"
+
 # A suite that looks reasonable, asserts against literals, and still misses the
 # boundary -- the failure mode this whole tool exists to find.
 VACUOUS_TESTS = '''\
@@ -74,13 +79,13 @@ def build(root, tests_source):
         fh.write(tests_source)
 
 
-def run_verify(root):
+def run_verify(root, target="tests"):
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONPATH"] = ROOT + os.pathsep + root
     p = subprocess.run(
         [sys.executable, "-m", "vacuity", "verify", root,
-         "--target", "tests", "--timeout", "90"],
+         "--target", target, "--timeout", "90"],
         cwd=root, capture_output=True, env=env, timeout=600)
     out = p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
     return p.returncode, out
@@ -132,10 +137,42 @@ def main():
     finally:
         shutil.rmtree(vac, ignore_errors=True)
 
-    # ---- 3. dry run must not modify anything ----------------------------
+    # ---- 3. a red baseline cannot prove that any mutant was caught ------
+    broken = tempfile.mkdtemp()
+    try:
+        build(broken, BROKEN_TESTS)
+        code, out = run_verify(broken)
+        print("=== already failing baseline ===")
+        print(out)
+        if code != 2 or "baseline tests did not pass (exit 1)" not in out:
+            failures.append("broken baseline: expected exit 2 with the "
+                            "pytest baseline failure, got %d\n%s" % (code, out))
+        if "% caught" in out or "SURVIVED" in out:
+            failures.append("broken baseline produced a mutation score")
+        # A missing test target also fails before mutation, even when another
+        # directory contains tests importing the candidate source file.
+        os.mkdir(os.path.join(broken, "empty"))
+        code, out = run_verify(broken, target="empty")
+        print("=== empty baseline target ===")
+        print(out)
+        if code != 2 or "baseline tests did not pass (exit 5)" not in out:
+            failures.append("empty baseline: expected exit 2 with no tests "
+                            "collected, got %d\n%s" % (code, out))
+        if "% caught" in out or "SURVIVED" in out:
+            failures.append("empty baseline produced a mutation score")
+        with io.open(os.path.join(broken, "lib.py"), "r", encoding="utf-8") as fh:
+            if fh.read() != LIB:
+                failures.append("baseline rejection modified the source")
+        if os.path.exists(os.path.join(broken, ".vacuity-journal.json")):
+            failures.append("baseline rejection created a journal")
+    finally:
+        shutil.rmtree(broken, ignore_errors=True)
+
+    # ---- 4. dry run must not modify anything ----------------------------
     dry = tempfile.mkdtemp()
     try:
-        build(dry, GOOD_TESTS)
+        # A red suite must still be able to inspect the planned mutations.
+        build(dry, BROKEN_TESTS)
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONPATH"] = ROOT + os.pathsep + dry
@@ -145,6 +182,8 @@ def main():
         with io.open(os.path.join(dry, "lib.py"), "r", encoding="utf-8") as fh:
             if fh.read() != LIB:
                 failures.append("--dry-run modified the source")
+        if p.returncode != 0:
+            failures.append("--dry-run unexpectedly ran the red baseline")
         if b"would mutate" not in p.stdout:
             failures.append("--dry-run reported no planned mutations")
         if os.path.exists(os.path.join(dry, ".vacuity-journal.json")):
@@ -159,7 +198,7 @@ def main():
             print("  - " + f)
         return 1
     print("verify self-checks passed: catches planted defects, restores source, "
-          "and reports nothing for dry runs")
+          "rejects an invalid baseline, and dry-runs without executing tests")
     return 0
 
 
