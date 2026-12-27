@@ -12,41 +12,47 @@ mutation-testing tools usually answer ("what is my mutation score").
 
 Safety, because this rewrites source files:
 
-  * every mutation is journalled to disk before it is applied, and the journal is
-    replayed on the next run, so a killed process does not leave corrupted source
-  * the original bytes are verified against a hash before restoring
-  * a timeout, a crash, or a keyboard interrupt restores before propagating
-  * `--dry-run` lists what would be mutated without touching anything
+  * every mutation is journalled before it is applied; an exact recorded mutant
+    can be restored on the next run, while conflicting bytes are left for review
+  * original and intended mutant fingerprints are checked before recovery
+  * a timeout, crash, or keyboard interrupt restores when the expected mutant
+    bytes are still present
+  * `--dry-run` lists mutations without applying them (pending recovery runs first)
 """
 
 from __future__ import annotations
 
 import ast
+import base64
+import binascii
+import bisect
+import codecs
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+import tokenize
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 JOURNAL_NAME = ".vacuity-journal.json"
+LOCK_NAME = ".vacuity.lock"
 
 # mutations that are almost always meaningful: change a constant, flip a
 # comparison, drop a boolean term. Deliberately NOT exhaustive -- an exhaustive
 # operator set makes the tool slow enough that nobody runs it.
 _MUTATIONS_DESC = """
-Mutation operators (first that parses and differs wins):
+Supported mutation operators (function bodies, exact tokens only):
 
-  constant   change a numeric literal          x + 1   -> x + 2
+  constant   change a numeric literal          x + 2   -> x + 3
   compare    flip a comparison operator        a < b   -> a <= b
-  boolean    negate a boolop term              a and b -> a or b
-  return     drop a return value               return x -> return None
-  branch     invert a branch test              if c:   -> if not c:
+  boolean    swap a boolean operator           a and b -> a or b
 """
 
 
@@ -97,7 +103,7 @@ class _Mutator(ast.NodeVisitor):
     """
 
     def __init__(self):
-        self.found: List[Tuple[str, int, int, str, str]] = []
+        self.found: List[Tuple[str, ast.AST, str, str, Optional[ast.AST], Optional[ast.AST]]] = []
         self._fn_depth = 0
 
     def visit_FunctionDef(self, node):
@@ -125,10 +131,9 @@ class _Mutator(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node):
         self.visit_FunctionDef(node)
 
-    def _record(self, kind, node, before, after):
+    def _record(self, kind, node, before, after, left=None, right=None):
         if self._fn_depth > 0:
-            self.found.append((kind, node.lineno, node.col_offset,
-                               before, after))
+            self.found.append((kind, node, before, after, left, right))
 
     def visit_Constant(self, node):
         if isinstance(node.value, bool):
@@ -138,22 +143,30 @@ class _Mutator(ast.NodeVisitor):
                 new = node.value + 2
             else:
                 new = node.value + 1
-            self._record("constant", node, repr(node.value), repr(new))
+            # Very large floats may not change when incremented, and some
+            # huge hexadecimal integers cannot be converted to decimal text.
+            if new != node.value:
+                try:
+                    self._record("constant", node, "", repr(new))
+                except ValueError:
+                    pass
         self.generic_visit(node)
 
     def visit_Compare(self, node):
         for i, op in enumerate(node.ops):
             flip = _COMPARE_FLIP.get(type(op))
             if flip is not None and i < len(node.comparators):
+                left = node.left if i == 0 else node.comparators[i - 1]
                 self._record("compare", node, _op_symbol(op),
-                             _op_symbol(flip()))
+                             _op_symbol(flip()), left, node.comparators[i])
                 break
         self.generic_visit(node)
 
     def visit_BoolOp(self, node):
         self._record("boolean", node,
                      "and" if isinstance(node.op, ast.And) else "or",
-                     "or" if isinstance(node.op, ast.And) else "and")
+                     "or" if isinstance(node.op, ast.And) else "and",
+                     node.values[0], node.values[1])
         self.generic_visit(node)
 
 
@@ -167,45 +180,127 @@ def _op_symbol(op) -> str:
     return "?"
 
 
+def read_source(path: str) -> Tuple[bytes, str, str]:
+    """Decode a safe subset of Python source encodings without translating newlines."""
+    with io.open(path, "rb") as fh:
+        raw = fh.read()
+    # Normalize only the header reader, not the source to be mutated, so
+    # detect_encoding also recognizes coding cookies in bare-CR files.
+    header = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(header).readline)
+    if codecs.lookup(encoding).name not in ("utf-8", "utf-8-sig", "ascii", "iso8859-1"):
+        raise ValueError("unsupported source encoding: " + encoding)
+    source = raw.decode(encoding)
+    if source.encode(encoding) != raw:
+        raise ValueError("source encoding cannot round-trip original bytes")
+    return raw, source, encoding
+
+
+def _source_lines(source: str) -> List[str]:
+    # Python line numbers count CR, LF, and CRLF, not Unicode line separators
+    # inside a literal. Preserve every line ending in the rewritten source.
+    return re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", source)
+
+
+def _node_position(node: ast.AST, lines: List[str], end=False):
+    """Convert AST's UTF-8 byte columns to tokenize's character columns."""
+    row = getattr(node, "end_lineno" if end else "lineno", None)
+    col = getattr(node, "end_col_offset" if end else "col_offset", None)
+    if row is None or col is None or not (1 <= row <= len(lines)):
+        return None
+    encoded = lines[row - 1].encode("utf-8")
+    if not (0 <= col <= len(encoded)):
+        return None
+    try:
+        return row, len(encoded[:col].decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+
+
 def mutations_for_source(source: str) -> List[Mutation]:
     try:
         tree = ast.parse(source)
-    except SyntaxError:
+        # Normalize newline characters only for tokenize. Preserve original
+        # source lines and byte-exact recovery when applying the mutation.
+        lexical_source = source.replace("\r\n", "\n").replace("\r", "\n")
+        insignificant = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+                         tokenize.DEDENT, tokenize.COMMENT, tokenize.ENDMARKER}
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(lexical_source).readline)
+                  if t.type not in insignificant]
+    except (SyntaxError, tokenize.TokenError, UnicodeError, ValueError):
         return []
 
     mutator = _Mutator()
     mutator.visit(tree)
-
+    lines = _source_lines(source)
+    starts = [t.start for t in tokens]
+    number_at = {t.start: t for t in tokens if t.type == tokenize.NUMBER}
     out = []
-    lines = source.splitlines(True)
-    for kind, lineno, col, before, after in mutator.found:
-        if not (1 <= lineno <= len(lines)):
+
+    for kind, node, before, after, left, right in mutator.found:
+        if kind == "constant":
+            # Match the entire NUMBER token to the exact AST Constant span.
+            # repr(value) is not the source spelling for 0x10, 1_000, 1e2, etc.
+            start = _node_position(node, lines)
+            end = _node_position(node, lines, end=True)
+            tok = number_at.get(start)
+            if tok is None or tok.end != end:
+                continue
+            before = tok.string
+        else:
+            # The AST Compare or BoolOp begins at the left operand, not its
+            # operator. Inspect only the gap between the adjacent operands,
+            # never any token inside an operand or a string literal.
+            gap_start = _node_position(left, lines, end=True)
+            gap_end = _node_position(right, lines)
+            if gap_start is None or gap_end is None or gap_start >= gap_end:
+                continue
+            low = bisect.bisect_left(starts, gap_start)
+            high = bisect.bisect_left(starts, gap_end)
+            operators = [t for t in tokens[low:high]
+                         if not (t.type == tokenize.OP and t.string in ("(", ")"))]
+            expected = before.split()
+            if ([t.string for t in operators] != expected or
+                    any(t.type not in (tokenize.NAME, tokenize.OP) for t in operators) or
+                    any(t.end > gap_end for t in operators)):
+                continue
+            start, end = operators[0].start, operators[-1].end
+            # Multiword operators must occupy one physical line. If the range
+            # cannot be proven exactly, do not generate a mutation.
+            if start[0] != end[0]:
+                continue
+            before = lines[start[0] - 1][start[1]:end[1]]
+        if start is None or end is None or start[0] != end[0]:
             continue
-        line = lines[lineno - 1]
-        # only mutate if the token is actually at/near that column, so a stale
-        # coordinate cannot rewrite an unrelated part of the line
-        window = line[col:col + 40] if col < len(line) else ""
-        if kind == "constant" and before not in window:
+        lineno, col = start
+        if lines[lineno - 1][col:end[1]] != before:
             continue
-        if kind == "compare" and before not in window:
+        mutation = Mutation(lineno, col, kind, before, after)
+        changed = apply_mutation(source, mutation)
+        if changed == source:
             continue
-        if kind == "boolean" and before not in window:
+        try:
+            # Never report an invalid edit as a test catching a real defect.
+            ast.parse(changed)
+        except (SyntaxError, ValueError):
             continue
-        out.append(Mutation(lineno, col, kind, before, after))
+        out.append(mutation)
     return out
 
 
 def apply_mutation(source: str, mutation: Mutation) -> str:
-    lines = source.splitlines(True)
+    lines = _source_lines(source)
     idx = mutation.lineno - 1
-    line = lines[idx]
-    head, tail = line[:mutation.col], line[mutation.col:]
-    # replace the first occurrence at or after the recorded column, which keeps
-    # the mutation on the intended operator rather than an earlier one
-    pos = tail.find(mutation.before)
-    if pos < 0:
+    col = mutation.col
+    if not (0 <= idx < len(lines) and 0 <= col <= len(lines[idx])):
         return source
-    lines[idx] = head + tail[:pos] + mutation.after + tail[pos + len(mutation.before):]
+    line = lines[idx]
+    end = col + len(mutation.before)
+    # The generated coordinates point at the exact token. If stale, fail
+    # closed rather than searching elsewhere on the line for a matching text.
+    if not mutation.before or line[col:end] != mutation.before:
+        return source
+    lines[idx] = line[:col] + mutation.after + line[end:]
     return "".join(lines)
 
 
@@ -216,72 +311,317 @@ def apply_mutation(source: str, mutation: Mutation) -> str:
 class Journal(object):
     """Records the original bytes of any file a run is about to modify.
 
-    Written and fsynced BEFORE the modification. A run that is killed leaves the
-    journal behind, and the next run restores from it before doing anything else.
+    Written and fsynced BEFORE the modification. A killed run leaves the
+    journal behind, and the next run attempts recovery before applying mutations.
+    Conflicting bytes are preserved with the journal for manual reconciliation.
     """
 
     def __init__(self, root):
-        self.path = os.path.join(str(root), JOURNAL_NAME)
+        self.root = os.path.abspath(root)
+        self.real_root = os.path.realpath(self.root)
+        self.path = os.path.join(self.root, JOURNAL_NAME)
+
+    @staticmethod
+    def _within(root: str, path: str) -> bool:
+        try:
+            return os.path.normcase(os.path.commonpath([root, path])) == os.path.normcase(root)
+        except ValueError:
+            # Paths on different Windows drives cannot share a project root.
+            return False
+
+    def _validate_path(self, path: str) -> str:
+        """Fail closed on paths outside this run's selected project tree."""
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ValueError("journal/source path must be absolute")
+        # Old and new CLI journals use normalized absolute source paths. Do
+        # not interpret untrusted relative traversal or ambiguous aliases.
+        root_drive = os.path.splitdrive(self.root)[0]
+        path_drive = os.path.splitdrive(path)[0]
+        if os.path.normcase(root_drive) != os.path.normcase(path_drive):
+            raise ValueError("journal/source path has a different or missing drive: " + path)
+        parts = path.replace(os.altsep, os.sep).split(os.sep) if os.altsep else path.split(os.sep)
+        if ".." in parts:
+            raise ValueError("journal/source path contains parent traversal: " + path)
+        normalized = os.path.abspath(path)
+        if (os.path.normcase(normalized) == os.path.normcase(self.root) or
+                not self._within(self.root, normalized) or
+                os.path.normcase(os.path.realpath(self.root)) != os.path.normcase(self.real_root) or
+                not self._within(self.real_root, os.path.realpath(normalized))):
+            raise ValueError("journal/source path outside project root: " + path)
+
+        # A symlink (even an internal one) can change its target between
+        # verification and restoration. Refuse linked descendants, but allow
+        # the user to select the project root itself through a symlink.
+        current = normalized
+        while os.path.normcase(current) != os.path.normcase(self.root):
+            if os.path.islink(current):
+                raise ValueError("journal/source path is a symbolic link: " + path)
+            current = os.path.dirname(current)
+        if os.path.lexists(normalized):
+            info = os.stat(normalized)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                raise ValueError("journal/source path is not an independent regular file: " + path)
+        return normalized
+
+    def validate_source_path(self, path: str) -> str:
+        path = self._validate_path(path)
+        if not path.endswith(".py"):
+            raise ValueError("journal/source path is not a Python source file: " + path)
+        return path
 
     def load(self) -> dict:
+        self._validate_path(self.path)
         try:
             with io.open(self.path, "r", encoding="utf-8") as fh:
                 return json.load(fh)
-        except (IOError, OSError, ValueError):
+        except FileNotFoundError:
             return {}
 
     def save(self, data: dict) -> None:
-        tmp = self.path + ".tmp"
-        with io.open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=1, sort_keys=True)
+        self._validate_path(self.path)
+        # A unique, exclusively created temporary file avoids following a
+        # pre-existing .vacuity-journal.json.tmp symlink when staging the journal.
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=self.root, prefix=JOURNAL_NAME + ".",
+                                             suffix=".tmp", delete=False) as fh:
+                tmp = fh.name
+                json.dump(data, fh, indent=1, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._validate_path(self.path)
+            os.replace(tmp, self.path)
+        finally:
+            if tmp is not None and os.path.exists(tmp):
+                os.remove(tmp)
+
+    def read_current(self, path: str) -> Optional[bytes]:
+        path = self.validate_source_path(path)
+        try:
+            with io.open(path, "rb") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _conflict(path: str) -> ValueError:
+        return ValueError("source changed outside this mutation or is missing; "
+                          "current file and recovery journal retained: " + path)
+
+    def require_current(self, path: str, expected: bytes) -> None:
+        if self.read_current(path) != expected:
+            raise self._conflict(path)
+
+    def _write_original(self, path: str, original: bytes) -> None:
+        self.validate_source_path(path)
+        with io.open(path, "wb") as fh:
+            fh.write(original)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, self.path)
+        if self.read_current(path) != original:
+            raise OSError("source restore verification failed: " + path)
 
-    def record(self, path: str, original: str) -> None:
+    def restore_after_mutation(self, path: str, original: bytes, mutant: bytes) -> None:
+        # Even a file changed back to original while tests ran is not evidence
+        # that the test process actually evaluated the mutant.
+        self.require_current(path, mutant)
+        self._write_original(path, original)
+
+    def record(self, path: str, original, expected: Optional[bytes] = None) -> None:
+        path = self.validate_source_path(path)
+        if isinstance(original, str):
+            original = original.encode("utf-8")
+        original_hash = hashlib.sha256(original).hexdigest()
+        if expected is not None:
+            self.require_current(path, original)
         data = self.load()
         if path not in data:
+            # Retain the old text-call API; new CLI verification always passes
+            # actual original and intended mutant bytes.
             data[path] = {
-                "text": original,
-                "sha256": hashlib.sha256(original.encode("utf-8")).hexdigest(),
+                "bytes_b64": base64.b64encode(original).decode("ascii"),
+                "sha256": original_hash,
             }
-            self.save(data)
+        elif data[path].get("sha256") != original_hash:
+            raise self._conflict(path)
+        elif expected is None:
+            return
+        elif data[path].get("expected_sha256") is not None:
+            raise ValueError("previous mutation is still pending: " + path)
+        if expected is not None:
+            data[path]["expected_sha256"] = hashlib.sha256(expected).hexdigest()
+        self.save(data)
 
-    def add_result(self, path: str, mutation: Mutation, caught: bool) -> None:
+    def add_result(self, path: str, mutation: Mutation,
+                   caught: Optional[bool], returncode: Optional[int] = None) -> None:
+        """Record a proven result, or caught=None for an inconclusive run."""
+        path = self.validate_source_path(path)
         data = self.load()
-        entry = data.setdefault(path, {})
-        entry.setdefault("results", []).append(
-            {"line": mutation.lineno, "kind": mutation.kind,
-             "before": mutation.before, "after": mutation.after,
-             "caught": caught})
+        if path not in data:
+            raise ValueError("recovery journal entry disappeared: " + path)
+        entry = data[path]
+        if "expected_sha256" in entry:
+            current = self.read_current(path)
+            if current is None or hashlib.sha256(current).hexdigest() != entry["sha256"]:
+                raise self._conflict(path)
+            # A completed mutation can no longer authorize replay of its old
+            # mutant fingerprint if another editor later changes the source.
+            entry["expected_sha256"] = None
+        result = {"line": mutation.lineno, "kind": mutation.kind,
+                  "before": mutation.before, "after": mutation.after,
+                  "caught": caught}
+        if returncode is not None:
+            result["returncode"] = returncode
+        entry.setdefault("results", []).append(result)
         self.save(data)
 
     def clear(self) -> None:
+        self._validate_path(self.path)
         try:
             os.remove(self.path)
-        except OSError:
+        except FileNotFoundError:
             pass
 
     def restore_pending(self) -> List[str]:
         """Put back any file a previous run failed to restore."""
         data = self.load()
-        restored = []
+        if not isinstance(data, dict):
+            raise ValueError("invalid recovery journal")
+        validated = []
+        # Validate all original bytes before changing even one file. A corrupt
+        # or incomplete journal must remain on disk for manual recovery.
+        seen = set()
         for path, entry in data.items():
-            text = entry.get("text")
-            if text is None:
-                continue
+            path = self.validate_source_path(path)
+            canonical = os.path.normcase(path)
+            if canonical in seen:
+                raise ValueError("duplicate journal/source path: " + path)
+            seen.add(canonical)
+            if not isinstance(entry, dict):
+                raise ValueError("invalid journal entry: " + path)
             try:
-                with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    current = fh.read()
-            except (IOError, OSError):
-                current = None
-            if current != text:
-                with io.open(path, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(text)
-                restored.append(path)
-        if restored:
+                if "bytes_b64" in entry:
+                    original = base64.b64decode(entry["bytes_b64"], validate=True)
+                elif isinstance(entry.get("text"), str):
+                    # Legacy journals held UTF-8 text, which may already have
+                    # lost original line endings before it was recorded.
+                    original = entry["text"].encode("utf-8")
+                else:
+                    raise ValueError("missing original bytes")
+            except (ValueError, TypeError, binascii.Error) as exc:
+                raise ValueError("invalid journal original: " + path) from exc
+            if hashlib.sha256(original).hexdigest() != entry.get("sha256"):
+                raise ValueError("journal checksum mismatch: " + path)
+            guarded = "expected_sha256" in entry
+            expected = entry.get("expected_sha256")
+            if (guarded and expected is not None and
+                    (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected))):
+                raise ValueError("invalid journal mutant checksum: " + path)
+            validated.append((path, original, "bytes_b64" not in entry,
+                              guarded, expected))
+
+        # Check all current files for conflicts before restoring any of them.
+        # Old entries do not carry the mutant's hash and retain their legacy
+        # recovery behavior; they cannot distinguish an external edit.
+        pending = []
+        for path, original, legacy, guarded, expected in validated:
+            current = self.read_current(path)
+            if guarded and current != original:
+                if (current is None or expected is None or
+                        hashlib.sha256(current).hexdigest() != expected):
+                    raise self._conflict(path)
+            if legacy and current is not None:
+                if current.replace(b"\r\n", b"\n").replace(b"\r", b"\n") == original:
+                    continue
+            if current != original:
+                pending.append((path, original, current))
+
+        restored = []
+        for path, original, prior in pending:
+            if self.read_current(path) != prior:
+                raise self._conflict(path)
+            self._write_original(path, original)
+            restored.append(path)
+        if data:
             self.clear()
         return restored
+
+
+class ProjectLockError(ValueError):
+    """The selected project cannot be exclusively verified."""
+
+
+class ProjectLock:
+    """Non-blocking OS lock for one selected project root.
+
+    The lock file is stable and deliberately never unlinked. Removing a
+    pathname while another process holds its inode could let a third verifier
+    acquire a different lock. The OS releases the lock when its descriptor is
+    closed, including on process exit, so a stale empty file is harmless.
+    """
+
+    def __init__(self, journal: Journal):
+        self.journal = journal
+        self.path = os.path.join(journal.root, LOCK_NAME)
+        self.fd = None
+
+    def _check_identity(self, fd: int) -> None:
+        self.journal._validate_path(self.path)
+        opened = os.fstat(fd)
+        current = os.stat(self.path, follow_symlinks=False)
+        if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(current.st_mode) or
+                opened.st_nlink != 1 or current.st_nlink != 1 or not opened.st_ino or
+                not os.path.samestat(opened, current)):
+            raise ValueError("lock file is not a stable independent regular file")
+
+    @staticmethod
+    def _acquire(fd: int) -> None:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif os.name == "nt":
+            import msvcrt
+            # CRT byte-range locks begin at the current offset and can extend
+            # beyond EOF, so an empty persistent lock file need not be written.
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            raise ValueError("OS file locking is unsupported on " + os.name)
+
+    def __enter__(self):
+        if self.fd is not None:
+            raise ProjectLockError("project lock is already held by this context")
+        fd = None
+        try:
+            self.journal._validate_path(self.path)
+            flags = os.O_RDWR | os.O_CREAT
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            flags |= getattr(os, "O_BINARY", 0)
+            fd = os.open(self.path, flags, 0o600)
+            os.set_inheritable(fd, False)
+            self._check_identity(fd)
+            self._acquire(fd)
+            self._check_identity(fd)
+        except BaseException as exc:
+            if fd is not None:
+                os.close(fd)
+            if isinstance(exc, (OSError, ValueError, ImportError, AttributeError)):
+                raise ProjectLockError(
+                    "cannot acquire project lock (another verify may be running, "
+                    "or locking is unavailable): %s: %s" % (self.path, exc)
+                ) from exc
+            raise
+        self.fd = fd
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            # Closing the non-inherited descriptor releases the OS lock.
+            # Never unlink the lock file, even on an exception.
+            os.close(fd)
+
 
 
 # --------------------------------------------------------------------------
@@ -300,6 +640,48 @@ class TestResult(object):
     def passed(self):
         return self.returncode == 0
 
+    @property
+    def outcome(self) -> str:
+        """Treat only pytest's two conclusive test exit codes as evidence.
+
+        Other codes include interruptions, infrastructure failures, collection
+        problems, the timeout sentinel (124), and subprocess signal exits.
+        See https://docs.pytest.org/en/stable/reference/exit-codes.html.
+        """
+        if self.returncode == 0:
+            return "survived"
+        if self.returncode == 1:
+            return "caught"
+        return "inconclusive"
+
+
+def _terminate_and_wait(proc: subprocess.Popen) -> None:
+    """Stop and reap only the direct child we launched, before source recovery.
+
+    A second Ctrl-C during cleanup must not let that child continue running
+    against restored sources. Even if signalling fails, wait for the direct
+    child to finish before returning to the mutation's restoration path.
+    This does not terminate arbitrary descendant processes.
+    """
+    try:
+        while True:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                break
+            except ProcessLookupError:
+                # The child exited between polling and signalling.
+                break
+            except KeyboardInterrupt:
+                continue
+    finally:
+        while True:
+            try:
+                proc.wait()
+                break
+            except KeyboardInterrupt:
+                continue
+
 
 def run_test_target(target: str, cwd: str, timeout: float = 120.0,
                     python: Optional[str] = None) -> TestResult:
@@ -308,6 +690,12 @@ def run_test_target(target: str, cwd: str, timeout: float = 120.0,
     Output goes to a file rather than a pipe: on Windows, `capture_output=True`
     can deadlock when the child writes enough to fill the pipe while the parent is
     blocked in wait(). That failure is silent and looks like a hang.
+
+    Writing bytecode is disabled, and every invocation uses a separate empty
+    cache prefix. Disabling writes alone does not prevent importing stale
+    existing .pyc files when a mutation preserves source size and mtime seconds.
+    Python's pycache prefix (3.8+) redirects reads as well as writes:
+    https://docs.python.org/3/library/sys.html#sys.pycache_prefix.
     """
     python = python or sys.executable
     env = dict(os.environ)
@@ -320,15 +708,25 @@ def run_test_target(target: str, cwd: str, timeout: float = 120.0,
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".log")
     tmp.close()
     try:
-        with io.open(tmp.name, "wb") as out:
-            proc = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
-                                    env=env)
-            try:
-                code = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                code = 124
+        # Never borrow a project cache or an inherited PYTHONPYCACHEPREFIX.
+        # Keep the new prefix alive until the child exits and let tempfile
+        # remove only our own directory; do not delete anything in the project.
+        with tempfile.TemporaryDirectory(prefix="vacuity-pycache-") as cache:
+            env["PYTHONPYCACHEPREFIX"] = cache
+            with io.open(tmp.name, "wb") as out:
+                proc = subprocess.Popen(cmd, cwd=cwd, stdout=out,
+                                        stderr=subprocess.STDOUT, env=env)
+                try:
+                    code = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _terminate_and_wait(proc)
+                    code = 124
+                except BaseException:
+                    # On Ctrl-C or another wait failure, do not remove the
+                    # cache, restore source, or release the project lock while
+                    # our own pytest process is still executing.
+                    _terminate_and_wait(proc)
+                    raise
         with io.open(tmp.name, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     finally:
@@ -339,64 +737,207 @@ def run_test_target(target: str, cwd: str, timeout: float = 120.0,
     return TestResult(code, time.time() - started, text)
 
 
+def target_path(root: str, target: str) -> str:
+    """The filesystem component of a pytest path or node ID."""
+    return os.path.abspath(os.path.join(root, target.split("::", 1)[0]))
+
+
+def _selected_tests(root: str, target: str, paths: Sequence[str]) -> Optional[Set[str]]:
+    from .astscan import _looks_like_test_file
+    selected = target_path(root, target)
+    if not Journal._within(root, selected):
+        return None
+    known = {os.path.normcase(p): p for p in paths}
+    if os.path.isfile(selected):
+        selected_file = known.get(os.path.normcase(selected))
+        if selected_file is None:
+            return None
+        seeds = {selected_file}
+        directory = os.path.dirname(selected)
+    elif os.path.isdir(selected):
+        seeds = {p for p in paths if Journal._within(selected, p) and
+                 _looks_like_test_file(os.path.basename(p))}
+        # A custom pytest collector may collect names we do not recognize.
+        if not any(os.path.basename(p) != "conftest.py" for p in seeds):
+            return None
+        directory = selected
+    else:
+        return None
+    # Pytest loads conftest.py in ancestors of the selected test path, not
+    # arbitrary test files in sibling directories.
+    while Journal._within(root, directory):
+        conftest = known.get(os.path.normcase(os.path.join(directory, "conftest.py")))
+        if conftest is not None:
+            seeds.add(conftest)
+        if os.path.normcase(directory) == os.path.normcase(root):
+            break
+        directory = os.path.dirname(directory)
+    return seeds
+
+
+def reachable_test_sources(root: str, target: str, paths: Sequence[str],
+                           validate_path) -> Optional[Set[str]]:
+    """Conservative static local-import closure from the chosen pytest target.
+
+    This is not a runtime coverage map. Follow absolute and relative AST imports,
+    package initializers, re-exports and literal dynamic imports. Unknown target
+    paths, unreadable modules or recognizable unresolved dynamic loading return
+    None; the CLI then does not prune candidate sources. No pytest plugin or
+    modification of the test invocation is required.
+    """
+    seeds = _selected_tests(root, target, paths)
+    if not seeds:
+        return None
+
+    aliases: Dict[str, Set[str]] = {}
+    packages: Dict[str, List[str]] = {}
+    root_name = os.path.basename(root)
+    # When the selected root is itself an importable package, preserve that
+    # context as well as conventional repository/src-layout suffix aliases.
+    root_package = (root_name.isidentifier() and any(
+        os.path.normcase(p) == os.path.normcase(os.path.join(root, "__init__.py"))
+        for p in paths))
+    for path in paths:
+        parts = os.path.relpath(path, root).split(os.sep)
+        parts[-1] = os.path.splitext(parts[-1])[0]
+        package = parts[:-1]
+        module = package if parts[-1] == "__init__" else parts
+        packages[path] = ([root_name] + package) if root_package else package
+        if root_package:
+            module = [root_name] + module
+        # Suffix aliases cover src/package/module.py and pytest's common
+        # test-directory import paths. Ambiguous local names are all retained.
+        for i in range(len(module)):
+            aliases.setdefault(".".join(module[i:]), set()).add(path)
+
+    pending = list(seeds)
+    seen: Set[str] = set()
+
+    def add_import(name):
+        if not name:
+            return
+        parts = name.split(".")
+        # Importing pkg.mod also executes pkg/__init__.py when present.
+        for i in range(1, len(parts) + 1):
+            pending.extend(aliases.get(".".join(parts[:i]), ()))
+
+    def literal_string(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            validate_path(path)
+            _, source, _ = read_source(path)
+            tree = ast.parse(source)
+        except (OSError, SyntaxError, LookupError, ValueError):
+            return None
+        dynamic_names = {"__import__": "builtin", "import_module": "importlib"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+                dynamic_names.update({a.asname or a.name: "importlib" for a in node.names
+                                      if a.name == "import_module"})
+            if isinstance(node, ast.ImportFrom) and node.module == "builtins":
+                dynamic_names.update({a.asname or a.name: "builtin" for a in node.names
+                                      if a.name == "__import__"})
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    add_import(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    package = packages[path]
+                    if node.level > len(package):
+                        return None
+                    prefix = package[:len(package) - node.level + 1]
+                    base = ".".join(prefix + ([base] if base else []))
+                add_import(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        add_import(base + "." + alias.name if base else alias.name)
+            elif isinstance(node, ast.Call):
+                func = node.func
+                name = (func.id if isinstance(func, ast.Name) else
+                        func.attr if isinstance(func, ast.Attribute) else "")
+                if name in dynamic_names:
+                    if (dynamic_names[name] == "builtin" and
+                            (len(node.args) > 1 or any(kw.arg != "name" for kw in node.keywords))):
+                        # __import__ can load additional fromlist modules or use
+                        # a relative level/globals; these are not assumed static.
+                        return None
+                    arg = node.args[0] if node.args else next(
+                        (kw.value for kw in node.keywords if kw.arg == "name"), None)
+                    module = literal_string(arg)
+                    if not module:
+                        return None
+                    if module.startswith("."):
+                        # For import_module('.mod', 'pkg'), both operands must
+                        # be literal. Other computed package contexts are unknown.
+                        package_arg = node.args[1] if len(node.args) > 1 else next(
+                            (kw.value for kw in node.keywords if kw.arg == "package"), None)
+                        package = literal_string(package_arg)
+                        level = len(module) - len(module.lstrip("."))
+                        if not package or level > len(package.split(".")):
+                            return None
+                        prefix = package.split(".")[:len(package.split(".")) - level + 1]
+                        module = ".".join(prefix + ([module[level:]] if module[level:] else []))
+                    add_import(module)
+                elif name in ("exec", "eval", "run_module", "run_path",
+                              "spec_from_file_location"):
+                    return None
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
+                    try:
+                        plugins = ast.literal_eval(node.value)
+                    except (SyntaxError, ValueError, TypeError):
+                        return None
+                    if isinstance(plugins, str):
+                        plugins = [plugins]
+                    if not isinstance(plugins, (list, tuple)) or not all(
+                            isinstance(plugin, str) for plugin in plugins):
+                        return None
+                    for plugin in plugins:
+                        add_import(plugin)
+    return seen
+
+
 def tests_import_module(root: str, module_path: str,
                         test_dirs=("tests", "test")) -> Optional[bool]:
-    """Does any test file import the given module?
+    """Compatibility helper for conventional test directories.
 
-    This exists because the first version of `verify` mutating every python file
-    and calling every survivor "your tests did not notice" was crying wolf. A
-    script in tools/ that no test imports has no tests, and reporting that as a
-    weakness in the suite is both wrong and useless -- it buries the real finding.
-
-    Returns True if imported, False if clearly not, None if undecidable.
+    The CLI computes the graph once for the actual selected target instead.
     """
-    try:
-        rel = os.path.relpath(module_path, root)
-    except ValueError:
+    from .astscan import DEFAULT_EXCLUDE
+    root = os.path.abspath(root)
+    module_path = os.path.abspath(module_path)
+    stem = os.path.splitext(os.path.basename(module_path))[0]
+    if (not Journal._within(root, module_path) or
+            stem in ("__init__", "__main__", "conftest", "setup", "noxfile") or
+            stem.startswith("test_") or stem.endswith("_test")):
         return None
-    if rel.startswith(".."):
-        return None
-
-    stem = os.path.splitext(os.path.basename(rel))[0]
-    if stem in ("__init__", "__main__", "conftest", "setup", "noxfile"):
-        return None
-    if stem.startswith("test_") or stem.endswith("_test"):
-        return None
-
-    # the importable names: `pkg.mod` and `mod`
-    parts = os.path.splitext(rel)[0].replace(os.sep, ".").split(".")
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    dotted = ".".join(parts) if parts else stem
-    candidates = {stem, dotted}
-    if len(parts) > 1:
-        candidates.add(".".join(parts[-2:]))
-
-    for d in test_dirs:
-        base = os.path.join(root, d)
-        if not os.path.isdir(base):
+    paths = []
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in DEFAULT_EXCLUDE]
+        paths.extend(os.path.join(directory, name) for name in files if name.endswith(".py"))
+    reachable: Set[str] = set()
+    found = False
+    for target in test_dirs:
+        if not os.path.exists(target_path(root, target)):
             continue
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [x for x in dirnames if x not in ("__pycache__",)]
-            for name in filenames:
-                if not name.endswith(".py"):
-                    continue
-                try:
-                    with io.open(os.path.join(dirpath, name), "r",
-                                 encoding="utf-8", errors="replace") as fh:
-                        text = fh.read()
-                except (IOError, OSError):
-                    continue
-                for cand in candidates:
-                    if ("import " + cand) in text or ("from " + cand) in text:
-                        return True
-                    # `from pkg import mod`
-                    if "." in cand:
-                        prefix, _, leaf = cand.rpartition(".")
-                        if ("from " + prefix) in text and \
-                                re.search(r"\b" + re.escape(leaf) + r"\b", text):
-                            return True
-    return False
+        found = True
+        result = reachable_test_sources(root, target, paths, Journal(root).validate_source_path)
+        if result is None:
+            return None
+        reachable.update(result)
+    return module_path in reachable if found else None
 
 
 def pytest_available(python: Optional[str] = None) -> bool:

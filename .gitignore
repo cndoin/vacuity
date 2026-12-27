@@ -5,3 +5,4 @@ build/
 dist/
 .vacuity-journal.json
 .pytest_cache/
+.vacuity.lock

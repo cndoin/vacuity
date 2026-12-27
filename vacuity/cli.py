@@ -78,8 +78,20 @@ def cmd_scan(args) -> int:
 def cmd_verify(args) -> int:
     root = os.path.abspath(args.path)
     journal = runner.Journal(root)
+    try:
+        with runner.ProjectLock(journal):
+            return _cmd_verify_locked(args, root, journal)
+    except runner.ProjectLockError as exc:
+        _emit("project lock unavailable; no recovery or mutations applied: " + str(exc))
+        return 2
 
-    restored = journal.restore_pending()
+
+def _cmd_verify_locked(args, root, journal) -> int:
+    try:
+        restored = journal.restore_pending()
+    except (OSError, ValueError) as exc:
+        _emit("could not recover source from journal; journal retained: " + str(exc))
+        return 2
     if restored:
         _emit("restored %d file(s) left modified by a previous run:" % len(restored))
         for p in restored:
@@ -92,66 +104,104 @@ def cmd_verify(args) -> int:
         _emit("  or use:      vacuity scan   (no dependencies, no execution)")
         return 2
 
-    # discover candidate source files
+    target = args.target or "tests"
+    explicit_target = runner.target_path(root, target)
+    # Discover both source candidates and local Python files that may form
+    # import chains from the selected test target.
     sources = []
+    python_paths = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in astscan.DEFAULT_EXCLUDE]
         for name in sorted(filenames):
             if not name.endswith(".py"):
                 continue
-            if astscan._looks_like_test_file(name):
+            path = os.path.join(dirpath, name)
+            python_paths.append(path)
+            relative = os.path.relpath(path, root).split(os.sep, 1)
+            test_support = (len(relative) == 2 and
+                            os.path.normcase(relative[0]) in ("tests", "test", "specs"))
+            # Helpers/fixtures under a conventional top-level test tree are
+            # part of the oracle, not production mutants. Keep them in the
+            # import graph so their production dependencies are still found.
+            if (test_support or astscan._looks_like_test_file(name) or
+                    os.path.normcase(path) == os.path.normcase(explicit_target)):
                 continue
-            if name == "conftest.py":
-                continue
-            sources.append(os.path.join(dirpath, name))
+            try:
+                journal.validate_source_path(path)
+            except (OSError, ValueError) as exc:
+                _emit("unsafe source path; no mutations applied: " + str(exc))
+                return 2
+            sources.append(path)
 
     if not sources:
         _emit("no non-test python files under " + root)
         return 2
 
-    # Only mutate code the tests actually import. A helper script nobody imports
-    # has no tests by construction, and reporting it as an untested survivor is
-    # noise that hides the real findings.
-    reachable = []
-    skipped_unimported = []
-    for path in sources:
-        imported = runner.tests_import_module(root, path)
-        if imported is False and not args.all_py:
-            skipped_unimported.append(os.path.relpath(path, root))
-            continue
-        reachable.append(path)
-    sources = reachable
-
-    if skipped_unimported:
-        _emit("skipping %d file(s) that no test imports:"
-              % len(skipped_unimported))
-        for name in skipped_unimported:
-            _emit("  " + name)
-        _emit("  (pass --all-py to mutate them anyway)")
-        _emit("")
+    # Follow the selected test path's local import graph, not every test in
+    # the repository. Static analysis is an approximation; if the graph is
+    # undecidable we retain candidates instead of claiming they are unreachable.
+    if not args.all_py:
+        scope = runner.reachable_test_sources(
+            root, target, python_paths, journal.validate_source_path)
+        if scope is None:
+            _emit("static import scope is undecidable; keeping all candidate source files")
+            _emit("")
+        else:
+            skipped_unimported = [p for p in sources if p not in scope]
+            sources = [p for p in sources if p in scope]
+            if skipped_unimported:
+                _emit("skipping %d file(s) without a static import path from the selected test target:"
+                      % len(skipped_unimported))
+                for path in skipped_unimported:
+                    _emit("  " + os.path.relpath(path, root))
+                _emit("  (pass --all-py to mutate them anyway)")
+                _emit("")
 
     if not sources:
         _emit("no test-reachable source files to mutate")
         return 2
 
+    if not args.dry_run:
+        # A mutant failing proves nothing if the unmodified suite already
+        # fails, cannot collect tests, or times out. Run exactly the same test
+        # target as each mutant before journalling or rewriting any source.
+        baseline = runner.run_test_target(target, cwd=root,
+                                          timeout=args.timeout)
+        if not baseline.passed:
+            _emit("baseline tests did not pass (exit %d); no mutations applied."
+                  % baseline.returncode)
+            if baseline.output.strip():
+                _emit(baseline.output.rstrip())
+            _emit("Fix the baseline test target before running verify.")
+            return 2
+
     total = 0
+    caught_total = 0
     survived_total = 0
+    inconclusive_total = 0
     results = []
 
     _emit("verifying %d source file(s) under %s" % (len(sources), root))
     _emit("")
 
+    skipped_source = 0
     for path in sources:
-        with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
-            original = fh.read()
+        rel = os.path.relpath(path, root)
+        try:
+            journal.validate_source_path(path)
+            original_bytes, original, encoding = runner.read_source(path)
+        except (OSError, SyntaxError, LookupError, ValueError) as exc:
+            _emit("  SKIPPED %s: cannot safely read source: %s" % (rel, exc))
+            skipped_source += 1
+            continue
         muts = runner.mutations_for_source(original)
         if not muts:
             continue
         if args.max_per_file:
             muts = muts[:args.max_per_file]
 
-        rel = os.path.relpath(path, root)
         survived = []
+        attempted_file = 0
         for mut in muts:
             mutated = runner.apply_mutation(original, mut)
             if mutated == original:
@@ -162,53 +212,84 @@ def cmd_verify(args) -> int:
                 total += 1
                 continue
 
-            # journal BEFORE writing
-            journal.record(path, original)
+            # Record the exact intended mutant before writing. Recheck the
+            # original after journalling as a concurrent editor may have
+            # changed it while the record was being saved.
+            mutant_bytes = mutated.encode(encoding)
+            if mutant_bytes == original_bytes:
+                continue
+            journal.record(path, original_bytes, expected=mutant_bytes)
             try:
-                with io.open(path, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(mutated)
-                res = runner.run_test_target(args.target or "tests", cwd=root,
+                journal.require_current(path, original_bytes)
+                with io.open(path, "wb") as fh:
+                    fh.write(mutant_bytes)
+                res = runner.run_test_target(target, cwd=root,
                                              timeout=args.timeout)
             finally:
-                with io.open(path, "w", encoding="utf-8", newline="") as fh:
-                    fh.write(original)
+                journal.restore_after_mutation(path, original_bytes, mutant_bytes)
 
-            caught = not res.passed
             total += 1
-            journal.add_result(path, mut, caught)
-            if not caught:
+            attempted_file += 1
+            outcome = res.outcome
+            journal.add_result(path, mut,
+                               None if outcome == "inconclusive" else outcome == "caught",
+                               returncode=res.returncode)
+            if outcome == "survived":
                 survived_total += 1
                 survived.append(mut)
                 results.append({"file": rel, "mutation": mut.as_dict()})
                 _emit("  SURVIVED  %s:%d  %s -> %s  (%s)"
                       % (rel, mut.lineno, mut.before, mut.after, mut.kind))
-            elif args.verbose:
-                _emit("  caught    %s:%d  %s -> %s"
-                      % (rel, mut.lineno, mut.before, mut.after))
+            elif outcome == "caught":
+                caught_total += 1
+                if args.verbose:
+                    _emit("  caught    %s:%d  %s -> %s"
+                          % (rel, mut.lineno, mut.before, mut.after))
+            else:
+                inconclusive_total += 1
+                _emit("  INCONCLUSIVE  %s:%d  %s -> %s  (%s; test command exit %d)"
+                      % (rel, mut.lineno, mut.before, mut.after,
+                         mut.kind, res.returncode))
+                if args.verbose and res.output.strip():
+                    _emit(res.output.rstrip())
 
         if survived and not args.dry_run:
             _emit("")
             _emit("  %s: %d/%d mutations survived -- your tests did not notice"
-                  % (rel, len(survived), len(muts)))
+                  % (rel, len(survived), attempted_file))
             _emit("")
 
     journal.clear()
 
     if args.dry_run:
         _emit("")
-        _emit("%d mutation(s) would be applied. Nothing was modified." % total)
-        return 0
+        _emit("%d mutation(s) would be applied. No source mutation was applied." % total)
+        return 2 if skipped_source else 0
 
     _emit("")
     if total == 0:
         _emit("no mutations could be generated; nothing was verified")
         return 2
-    pct = 100.0 * (total - survived_total) / total
-    _emit("%d mutation(s), %d survived, %.1f%% caught" % (total, survived_total, pct))
+    summary = "%d mutation(s), %d caught, %d survived, %d inconclusive" % (
+        total, caught_total, survived_total, inconclusive_total)
+    if not inconclusive_total and not skipped_source:
+        summary += ", %.1f%% caught" % (100.0 * caught_total / total)
+    _emit(summary)
     if survived_total:
         _emit("")
         _emit("A surviving mutation means the code changed and every test still passed.")
         _emit("Those are the lines your suite does not actually check.")
+    if skipped_source:
+        _emit("Verification incomplete: %d source file(s) could not be read safely. "
+              "No percentage reported." % skipped_source)
+        return 2
+    if inconclusive_total:
+        _emit("")
+        _emit("Verification incomplete: an inconclusive run does not prove "
+              "that a mutation was caught. No percentage reported.")
+        _emit("Check test command exit codes and use --verbose for test output.")
+        return 2
+    if survived_total:
         return 1
     _emit("every mutation was caught -- the tests do constrain the code")
     return 0
@@ -314,7 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--dry-run", action="store_true")
     v.add_argument("--verbose", "-v", action="store_true")
     v.add_argument("--all-py", action="store_true",
-                   help="mutate every .py, not only files a test imports")
+                   help="mutate every candidate source .py, not only statically reachable ones")
     v.set_defaults(func=cmd_verify)
 
     e = sub.add_parser("explain", help="what each finding means")
@@ -331,7 +412,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not getattr(args, "func", None):
         parser.print_help()
         return 2
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (OSError, ValueError) as exc:
+        if args.func is not cmd_verify:
+            raise
+        _emit("verification stopped: %s; any recovery journal was retained" % exc)
+        return 2
 
 
 if __name__ == "__main__":

@@ -125,7 +125,7 @@ untested" rather than "what is my score".
   code and observing the test, which is `verify`, not `scan`.
 - **It does not measure coverage.** Coverage and vacuity are orthogonal. The
   `<=`→`<` findings above were on lines that were executed and covered.
-- **`verify` is not a full mutation-testing framework.** Five operators, one file
+- **`verify` is not a full mutation-testing framework.** Three operator families, one file
   at a time, no test-to-mutant mapping optimisation. It is sized for "run it on a
   package before you publish", not for a monorepo CI gate.
 
@@ -135,11 +135,9 @@ Deliberately few. An exhaustive operator set makes the tool too slow to run.
 
 | operator | example |
 |---|---|
-| `constant` | `x + 1` → `x + 2` |
+| `constant` | `x + 2` → `x + 3` |
 | `compare` | `a < b` → `a <= b` |
 | `boolean` | `a and b` → `a or b` |
-| `return` | drop a return value |
-| `branch` | invert a branch test |
 
 **Only code inside function bodies is mutated.** Module-level constants and
 function default arguments are deliberately skipped. The first version of this
@@ -147,16 +145,57 @@ tool mutated them, and produced a 40%-caught score that was mostly
 `M_DEFAULT = 1.0` and `width=900` repeated across modules — technically true,
 practically worthless, and it buried the real findings.
 
+Mutation locations are matched against full Python tokens at their AST source
+coordinates. A comparison or boolean operator is located between its adjacent
+operands, not by searching inside their strings. Numeric mutations replace the
+entire literal (including forms such as `1_000` and `0x10`), and candidates
+that cannot be located exactly or parsed are skipped.
+
 ## Safety
 
 `verify` rewrites your source files. That is a serious thing for a tool to do, so:
 
+- each `verify` (including recovery and dry-run) first acquires a non-blocking
+  OS lock for its selected project root. A second verifier or unavailable
+  locking fails closed before accessing the recovery journal or mutating source.
+  The empty `.vacuity.lock` file remains between runs; the OS releases the lock
+  on process exit. Ignore it in version control and do not remove it while a
+  verifier may be running.
 - every mutation is **journalled to disk and fsynced before it is applied**
-- the original bytes are hashed, and compared before restoring
-- a timeout, crash, or Ctrl-C restores before propagating
-- a killed run leaves a journal; the next run restores from it before doing
-  anything else
-- `--dry-run` lists what would be mutated and touches nothing
+- original bytes (including CRLF, LF, UTF-8 BOM and Latin-1) are preserved,
+  hashed and verified when recovering; invalid journals are retained
+- unsupported or non-round-tripping encodings are skipped with an incomplete
+  verification result instead of replacing characters or rewriting source
+- journal recovery validates all paths against the selected project before any
+  restoration; linked or non-regular source files and outside paths are refused.
+  The journal is retained on rejection.
+- before mutation and restoration, current bytes are checked against the
+  original and exact intended mutant respectively. An unexpected change,
+  missing file, or partial write stops verification without a score, retains
+  the recovery journal, and does not overwrite the current file
+- on a timeout or Ctrl-C handled by the verifier, its direct pytest process is
+  terminated and reaped before the source is restored and the project lock is
+  released (if the file still contains the exact expected mutant). This does
+  not terminate arbitrary descendant processes.
+- a killed run leaves a journal; the next run restores an exact known mutant
+  before doing anything else and refuses a conflicting edit. Hard-killing the
+  verifier itself can bypass child cleanup; ensure its test subprocesses have
+  stopped before starting recovery.
+- `--dry-run` lists what would be mutated without applying new mutations
+  (pending recovery still runs first)
+
+Run against a private working copy without concurrent source or filesystem
+changes. The lock coordinates cooperating versions of vacuity using the same
+selected root; it does not protect overlapping roots, editors, other tools,
+or filesystems without reliable cross-process locking. Path validation and
+byte checks are fail-closed checks, not an atomic filesystem sandbox against
+a process replacing path components during verification.
+
+Old journals without an intended-mutant checksum retain legacy recovery
+behavior; they cannot distinguish an external edit from a mutant. Old text-only
+journals also cannot recover original bytes already lost by older versions'
+newline/encoding conversion. If recovery reports a conflict, keep the journal
+and current source separately and reconcile them manually before rerunning.
 
 The journal mechanism exists because I wrote a mutation tool that got killed
 mid-run and left a source file corrupted. That is a real failure mode, not a
@@ -177,7 +216,43 @@ vacuity verify . --target tests --max-per-file 5
 vacuity verify . --timeout 120 --all-py   # include files no test imports
 ```
 
+By default candidate selection follows a static local import graph from the
+chosen `--target` test directory or file (a pytest node ID uses its containing
+file). It follows package initializers, relative imports, re-exports and simple
+literal dynamic imports, including conventional src-layout packages and
+ancestor conftests. It is a conservative approximation, not runtime coverage:
+conditional imports and duplicate module names can retain extra candidates,
+and custom import mechanisms may not be visible. Undecidable import scopes keep
+all candidate source files, and `--all-py` explicitly disables pruning.
+Conventional top-level `tests/`, `test/` and `specs/` trees (including their
+helpers and fixtures) remain fixed while their imports are followed. For
+custom pytest collectors or colocated tests, specify the test file/node ID
+explicitly so it is not treated as a source file.
+
 Exit codes: `0` clean, `1` findings worth failing on, `2` could not run.
+
+Before changing any source, `verify` runs the unmodified suite against the same
+pytest target and timeout used for mutations. An already failing suite, a target
+with no collected tests, or a timeout stops verification with exit `2` and no
+mutation score. Otherwise an unrelated pre-existing failure could make every
+mutation look caught. `--dry-run` does not run this baseline.
+
+After a green baseline, only a mutation run with pytest exit `1` counts as
+caught; exit `0` means it survived. All other exit codes are inconclusive,
+including collection errors, interrupted or timed-out runs, and infrastructure
+failures (see [pytest exit codes](https://docs.pytest.org/en/stable/reference/exit-codes.html)).
+Verification reports counts for caught, survived and inconclusive mutations. If
+any are inconclusive it returns exit `2`, even if other mutations survived, and
+does not report a percentage. Use `--verbose` to inspect the test output. Source
+restoration and journalling still apply to every attempted mutation.
+
+On Python 3.8+, each baseline or mutation run uses a fresh temporary
+[bytecode cache prefix](https://docs.python.org/3/library/sys.html#sys.pycache_prefix)
+with bytecode writing disabled. For normal Python source-module imports, existing
+source-tree and caller-specified caches are bypassed; the runner removes only
+its own temporary directories. This prevents a same-size, same-timestamp
+mutation from accidentally testing cached original code. Custom import loaders
+and sourceless modules are outside this guarantee.
 
 In CI:
 
@@ -208,7 +283,7 @@ Python 3.8+. Standard library only, enforced by CI.
 
 ## Every finding this tool reports, it reports on itself
 
-The suite has 49 tests, and its main job is proving the detectors can fail:
+The suite has 51 tests, and its main job is proving the detectors can fail:
 
 - **each detector is tested against a fixture that must be flagged and one that
   must not.** A detector that fires on everything is as useless as one that fires
