@@ -15,7 +15,9 @@ in a way that is much easier to miss.
 from __future__ import annotations
 
 import io
+import json
 import os
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -79,16 +81,106 @@ def build(root, tests_source, lib_source=LIB):
         fh.write(tests_source)
 
 
-def run_verify(root, target="tests"):
+def run_verify(root, target="tests", env_overrides=None):
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONPATH"] = ROOT + os.pathsep + root
+    for key, value in (env_overrides or {}).items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     p = subprocess.run(
         [sys.executable, "-m", "vacuity", "verify", root,
          "--target", target, "--timeout", "90"],
         cwd=root, capture_output=True, env=env, timeout=600)
     out = p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
     return p.returncode, out
+
+
+def check_cache_isolation(root, caller_cache=False):
+    """Reproduce a still-valid original .pyc after a same-size source edit."""
+    lib_source = "def probe():\n    return 1\n"
+    tests_source = r"""import json
+import sys
+from pathlib import Path
+from lib import probe
+
+def test_probe():
+    with (Path(__file__).parents[1] / "observed.jsonl").open(
+            "a", encoding="utf-8") as log:
+        log.write(json.dumps([probe(), sys.pycache_prefix,
+                              sys.dont_write_bytecode]) + "\n")
+    assert probe() == 1
+"""
+    build(root, tests_source, lib_source=lib_source)
+    path = os.path.join(root, "lib.py")
+    stamp = 1609459200
+    os.utime(path, (stamp, stamp))
+    # Fix the timestamp before pytest imports lib in both processes so cache
+    # validation is deterministic, rather than racing the wall-clock second.
+    with io.open(os.path.join(root, "conftest.py"), "w", encoding="utf-8",
+                 newline="") as fh:
+        fh.write("import os\nfrom pathlib import Path\n\n"
+                 "def pytest_sessionstart(session):\n"
+                 "    os.utime(str(Path(__file__).parent / 'lib.py'), "
+                 "(1609459200, 1609459200))\n")
+    prefix = None
+    if caller_cache:
+        # A caller-provided prefix must not be borrowed either. Ask the same
+        # interpreter to compute the platform-specific mirrored cache path
+        # (Windows paths need not have the same structure as POSIX paths).
+        prefix = os.path.join(root, "caller cache")
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        cache = subprocess.check_output(
+            [sys.executable, "-B", "-X", "pycache_prefix=" + prefix,
+             "-c", "import importlib.util,sys;"
+             "print(importlib.util.cache_from_source(sys.argv[1]))", path],
+            env=env, encoding="utf-8").rstrip("\r\n")
+    else:
+        cache = os.path.join(root, "__pycache__",
+                             "lib." + sys.implementation.cache_tag + ".pyc")
+    py_compile.compile(path, cfile=cache, doraise=True,
+                       invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+    with io.open(cache, "rb") as fh:
+        before = fh.read()
+    cache_mtime = os.stat(cache).st_mtime_ns
+    code, out = run_verify(
+        root, env_overrides={"PYTHONPYCACHEPREFIX": prefix,
+                             "PYTHONDONTWRITEBYTECODE": "1"})
+    print("=== stale %s cache ===" % ("caller-prefix" if caller_cache else "project"))
+    print(out)
+    failures = []
+    if code != 0 or "1 mutation(s), 1 caught, 0 survived, 0 inconclusive" not in out:
+        failures.append("cached original code hid a real mutation: %d\n%s" %
+                        (code, out))
+    try:
+        with io.open(os.path.join(root, "observed.jsonl"), "r",
+                     encoding="utf-8") as fh:
+            observations = [json.loads(line) for line in fh]
+    except (IOError, ValueError):
+        observations = []
+    if len(observations) != 2 or [obs[0] for obs in observations] != [1, 3]:
+        failures.append("baseline/mutant did not see original/modified source: %r"
+                        % (observations,))
+    else:
+        prefixes = [obs[1] for obs in observations]
+        if (not all(prefixes) or len(set(prefixes)) != 2 or prefix in prefixes or
+                any(os.path.exists(item) for item in prefixes) or
+                not all(obs[2] for obs in observations)):
+            failures.append("test runs did not use separate, cleaned temporary "
+                            "prefixes with bytecode writes disabled: %r"
+                            % (observations,))
+    with io.open(path, "rb") as fh:
+        if fh.read() != lib_source.encode("utf-8"):
+            failures.append("verification did not restore source bytes")
+    with io.open(cache, "rb") as fh:
+        if fh.read() != before or os.stat(cache).st_mtime_ns != cache_mtime:
+            failures.append("verification changed an existing cache file")
+    if os.path.exists(os.path.join(root, ".vacuity-journal.json")):
+        failures.append("cache-isolation verification left a journal")
+    return failures
 
 
 def main():
@@ -209,7 +301,15 @@ if probe()[0] == 1:
         finally:
             shutil.rmtree(uncertain, ignore_errors=True)
 
-    # ---- 5. dry run must not modify anything ----------------------------
+    # ---- 5. cached original bytecode must not hide a real mutation ------
+    for caller_cache in (False, True):
+        cached = tempfile.mkdtemp()
+        try:
+            failures.extend(check_cache_isolation(cached, caller_cache))
+        finally:
+            shutil.rmtree(cached, ignore_errors=True)
+
+    # ---- 6. dry run must not modify anything ----------------------------
     dry = tempfile.mkdtemp()
     try:
         # A red suite must still be able to inspect the planned mutations.
@@ -240,7 +340,7 @@ if probe()[0] == 1:
         return 1
     print("verify self-checks passed: catches planted defects, restores source, "
           "rejects invalid baselines and inconclusive mutants, "
-          "and dry-runs without executing tests")
+          "isolates stale bytecode caches, and dry-runs without executing tests")
     return 0
 
 

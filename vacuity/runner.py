@@ -326,6 +326,12 @@ def run_test_target(target: str, cwd: str, timeout: float = 120.0,
     Output goes to a file rather than a pipe: on Windows, `capture_output=True`
     can deadlock when the child writes enough to fill the pipe while the parent is
     blocked in wait(). That failure is silent and looks like a hang.
+
+    Writing bytecode is disabled, and every invocation uses a separate empty
+    cache prefix. Disabling writes alone does not prevent importing stale
+    existing .pyc files when a mutation preserves source size and mtime seconds.
+    Python's pycache prefix (3.8+) redirects reads as well as writes:
+    https://docs.python.org/3/library/sys.html#sys.pycache_prefix.
     """
     python = python or sys.executable
     env = dict(os.environ)
@@ -338,15 +344,20 @@ def run_test_target(target: str, cwd: str, timeout: float = 120.0,
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".log")
     tmp.close()
     try:
-        with io.open(tmp.name, "wb") as out:
-            proc = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
-                                    env=env)
-            try:
-                code = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                code = 124
+        # Never borrow a project cache or an inherited PYTHONPYCACHEPREFIX.
+        # Keep the new prefix alive until the child exits and let tempfile
+        # remove only our own directory; do not delete anything in the project.
+        with tempfile.TemporaryDirectory(prefix="vacuity-pycache-") as cache:
+            env["PYTHONPYCACHEPREFIX"] = cache
+            with io.open(tmp.name, "wb") as out:
+                proc = subprocess.Popen(cmd, cwd=cwd, stdout=out,
+                                        stderr=subprocess.STDOUT, env=env)
+                try:
+                    code = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    code = 124
         with io.open(tmp.name, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     finally:

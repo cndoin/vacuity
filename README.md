@@ -194,6 +194,14 @@ any are inconclusive it returns exit `2`, even if other mutations survived, and
 does not report a percentage. Use `--verbose` to inspect the test output. Source
 restoration and journalling still apply to every attempted mutation.
 
+On Python 3.8+, each baseline or mutation run uses a fresh temporary
+[bytecode cache prefix](https://docs.python.org/3/library/sys.html#sys.pycache_prefix)
+with bytecode writing disabled. For normal Python source-module imports, existing
+source-tree and caller-specified caches are bypassed; the runner removes only
+its own temporary directories. This prevents a same-size, same-timestamp
+mutation from accidentally testing cached original code. Custom import loaders
+and sourceless modules are outside this guarantee.
+
 In CI:
 
 ```yaml
