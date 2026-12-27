@@ -12,11 +12,12 @@ mutation-testing tools usually answer ("what is my mutation score").
 
 Safety, because this rewrites source files:
 
-  * every mutation is journalled to disk before it is applied, and the journal is
-    replayed on the next run, so a killed process does not leave corrupted source
-  * the original bytes are verified against a hash before restoring
-  * a timeout, a crash, or a keyboard interrupt restores before propagating
-  * `--dry-run` lists what would be mutated without touching anything
+  * every mutation is journalled before it is applied; an exact recorded mutant
+    can be restored on the next run, while conflicting bytes are left for review
+  * original and intended mutant fingerprints are checked before recovery
+  * a timeout, crash, or keyboard interrupt restores when the expected mutant
+    bytes are still present
+  * `--dry-run` lists mutations without applying them (pending recovery runs first)
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ import tokenize
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 JOURNAL_NAME = ".vacuity-journal.json"
+LOCK_NAME = ".vacuity.lock"
 
 # mutations that are almost always meaningful: change a constant, flip a
 # comparison, drop a boolean term. Deliberately NOT exhaustive -- an exhaustive
@@ -311,8 +313,9 @@ def apply_mutation(source: str, mutation: Mutation) -> str:
 class Journal(object):
     """Records the original bytes of any file a run is about to modify.
 
-    Written and fsynced BEFORE the modification. A run that is killed leaves the
-    journal behind, and the next run restores from it before doing anything else.
+    Written and fsynced BEFORE the modification. A killed run leaves the
+    journal behind, and the next run attempts recovery before applying mutations.
+    Conflicting bytes are preserved with the journal for manual reconciliation.
     """
 
     def __init__(self, root):
@@ -395,26 +398,78 @@ class Journal(object):
             if tmp is not None and os.path.exists(tmp):
                 os.remove(tmp)
 
-    def record(self, path: str, original) -> None:
+    def read_current(self, path: str) -> Optional[bytes]:
         path = self.validate_source_path(path)
+        try:
+            with io.open(path, "rb") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _conflict(path: str) -> ValueError:
+        return ValueError("source changed outside this mutation or is missing; "
+                          "current file and recovery journal retained: " + path)
+
+    def require_current(self, path: str, expected: bytes) -> None:
+        if self.read_current(path) != expected:
+            raise self._conflict(path)
+
+    def _write_original(self, path: str, original: bytes) -> None:
+        self.validate_source_path(path)
+        with io.open(path, "wb") as fh:
+            fh.write(original)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if self.read_current(path) != original:
+            raise OSError("source restore verification failed: " + path)
+
+    def restore_after_mutation(self, path: str, original: bytes, mutant: bytes) -> None:
+        # Even a file changed back to original while tests ran is not evidence
+        # that the test process actually evaluated the mutant.
+        self.require_current(path, mutant)
+        self._write_original(path, original)
+
+    def record(self, path: str, original, expected: Optional[bytes] = None) -> None:
+        path = self.validate_source_path(path)
+        if isinstance(original, str):
+            original = original.encode("utf-8")
+        original_hash = hashlib.sha256(original).hexdigest()
+        if expected is not None:
+            self.require_current(path, original)
         data = self.load()
         if path not in data:
-            # Retain the old text-call API; new verification always passes
-            # the original bytes read from disk, never re-encoded text.
-            if isinstance(original, str):
-                original = original.encode("utf-8")
+            # Retain the old text-call API; new CLI verification always passes
+            # actual original and intended mutant bytes.
             data[path] = {
                 "bytes_b64": base64.b64encode(original).decode("ascii"),
-                "sha256": hashlib.sha256(original).hexdigest(),
+                "sha256": original_hash,
             }
-            self.save(data)
+        elif data[path].get("sha256") != original_hash:
+            raise self._conflict(path)
+        elif expected is None:
+            return
+        elif data[path].get("expected_sha256") is not None:
+            raise ValueError("previous mutation is still pending: " + path)
+        if expected is not None:
+            data[path]["expected_sha256"] = hashlib.sha256(expected).hexdigest()
+        self.save(data)
 
     def add_result(self, path: str, mutation: Mutation,
                    caught: Optional[bool], returncode: Optional[int] = None) -> None:
         """Record a proven result, or caught=None for an inconclusive run."""
         path = self.validate_source_path(path)
         data = self.load()
-        entry = data.setdefault(path, {})
+        if path not in data:
+            raise ValueError("recovery journal entry disappeared: " + path)
+        entry = data[path]
+        if "expected_sha256" in entry:
+            current = self.read_current(path)
+            if current is None or hashlib.sha256(current).hexdigest() != entry["sha256"]:
+                raise self._conflict(path)
+            # A completed mutation can no longer authorize replay of its old
+            # mutant fingerprint if another editor later changes the source.
+            entry["expected_sha256"] = None
         result = {"line": mutation.lineno, "kind": mutation.kind,
                   "before": mutation.before, "after": mutation.after,
                   "caught": caught}
@@ -460,35 +515,115 @@ class Journal(object):
                 raise ValueError("invalid journal original: " + path) from exc
             if hashlib.sha256(original).hexdigest() != entry.get("sha256"):
                 raise ValueError("journal checksum mismatch: " + path)
-            validated.append((path, original, "bytes_b64" not in entry))
+            guarded = "expected_sha256" in entry
+            expected = entry.get("expected_sha256")
+            if (guarded and expected is not None and
+                    (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected))):
+                raise ValueError("invalid journal mutant checksum: " + path)
+            validated.append((path, original, "bytes_b64" not in entry,
+                              guarded, expected))
 
-        restored = []
-        for path, original, legacy in validated:
-            self.validate_source_path(path)
-            try:
-                with io.open(path, "rb") as fh:
-                    current = fh.read()
-            except FileNotFoundError:
-                current = None
+        # Check all current files for conflicts before restoring any of them.
+        # Old entries do not carry the mutant's hash and retain their legacy
+        # recovery behavior; they cannot distinguish an external edit.
+        pending = []
+        for path, original, legacy, guarded, expected in validated:
+            current = self.read_current(path)
+            if guarded and current != original:
+                if (current is None or expected is None or
+                        hashlib.sha256(current).hexdigest() != expected):
+                    raise self._conflict(path)
             if legacy and current is not None:
-                # Old journals normalized newlines while reading. If the
-                # original text is already present, keep the actual bytes;
-                # the legacy checksum cannot establish the prior line endings.
                 if current.replace(b"\r\n", b"\n").replace(b"\r", b"\n") == original:
                     continue
             if current != original:
-                self.validate_source_path(path)
-                with io.open(path, "wb") as fh:
-                    fh.write(original)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                with io.open(path, "rb") as fh:
-                    if fh.read() != original:
-                        raise OSError("journal restore verification failed: " + path)
-                restored.append(path)
+                pending.append((path, original, current))
+
+        restored = []
+        for path, original, prior in pending:
+            if self.read_current(path) != prior:
+                raise self._conflict(path)
+            self._write_original(path, original)
+            restored.append(path)
         if data:
             self.clear()
         return restored
+
+
+class ProjectLockError(ValueError):
+    """The selected project cannot be exclusively verified."""
+
+
+class ProjectLock:
+    """Non-blocking OS lock for one selected project root.
+
+    The lock file is stable and deliberately never unlinked. Removing a
+    pathname while another process holds its inode could let a third verifier
+    acquire a different lock. The OS releases the lock when its descriptor is
+    closed, including on process exit, so a stale empty file is harmless.
+    """
+
+    def __init__(self, journal: Journal):
+        self.journal = journal
+        self.path = os.path.join(journal.root, LOCK_NAME)
+        self.fd = None
+
+    def _check_identity(self, fd: int) -> None:
+        self.journal._validate_path(self.path)
+        opened = os.fstat(fd)
+        current = os.stat(self.path, follow_symlinks=False)
+        if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(current.st_mode) or
+                opened.st_nlink != 1 or current.st_nlink != 1 or not opened.st_ino or
+                not os.path.samestat(opened, current)):
+            raise ValueError("lock file is not a stable independent regular file")
+
+    @staticmethod
+    def _acquire(fd: int) -> None:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif os.name == "nt":
+            import msvcrt
+            # CRT byte-range locks begin at the current offset and can extend
+            # beyond EOF, so an empty persistent lock file need not be written.
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            raise ValueError("OS file locking is unsupported on " + os.name)
+
+    def __enter__(self):
+        if self.fd is not None:
+            raise ProjectLockError("project lock is already held by this context")
+        fd = None
+        try:
+            self.journal._validate_path(self.path)
+            flags = os.O_RDWR | os.O_CREAT
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            flags |= getattr(os, "O_BINARY", 0)
+            fd = os.open(self.path, flags, 0o600)
+            os.set_inheritable(fd, False)
+            self._check_identity(fd)
+            self._acquire(fd)
+            self._check_identity(fd)
+        except BaseException as exc:
+            if fd is not None:
+                os.close(fd)
+            if isinstance(exc, (OSError, ValueError, ImportError, AttributeError)):
+                raise ProjectLockError(
+                    "cannot acquire project lock (another verify may be running, "
+                    "or locking is unavailable): %s: %s" % (self.path, exc)
+                ) from exc
+            raise
+        self.fd = fd
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            # Closing the non-inherited descriptor releases the OS lock.
+            # Never unlink the lock file, even on an exception.
+            os.close(fd)
+
 
 
 # --------------------------------------------------------------------------

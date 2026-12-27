@@ -615,6 +615,99 @@ class TestJournalRecovery(unittest.TestCase):
             self.assertEqual(b"sentinel", sentinel.read_bytes())
             self.assertFalse(os.path.exists(j.path))
 
+    def test_guarded_record_recovery_requires_expected_mutant(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.py"
+            original = b"x = 1\r\n"
+            mutant = b"x = 3\r\n"
+            path.write_bytes(original)
+            j = runner.Journal(directory)
+            j.record(str(path), original, expected=mutant)
+            self.assertEqual(hashlib.sha256(mutant).hexdigest(),
+                             j.load()[str(path)]["expected_sha256"])
+            path.write_bytes(mutant)
+            self.assertEqual([str(path)], j.restore_pending())
+            self.assertEqual(original, path.read_bytes())
+            self.assertFalse(os.path.exists(j.path))
+
+    def test_guarded_conflict_preflights_all_files(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / "a.py", root / "b.py"
+            original, mutant = b"x = 1\r\n", b"x = 3\r\n"
+            j = runner.Journal(directory)
+            for path in (first, second):
+                path.write_bytes(original)
+                j.record(str(path), original, expected=mutant)
+                path.write_bytes(mutant)
+            second.write_bytes(b"x = 42  # external edit\r\n")
+            before_journal = Path(j.path).read_bytes()
+            with self.assertRaises(ValueError):
+                j.restore_pending()
+            self.assertEqual(mutant, first.read_bytes())
+            self.assertEqual(b"x = 42  # external edit\r\n", second.read_bytes())
+            self.assertEqual(before_journal, Path(j.path).read_bytes())
+            second.unlink()
+            with self.assertRaises(ValueError):
+                j.restore_pending()
+            self.assertFalse(second.exists())
+            self.assertEqual(mutant, first.read_bytes())
+
+    def test_guarded_completed_mutant_cannot_authorize_later_edit(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.py"
+            original, mutant = b"x = 1\n", b"x = 3\n"
+            path.write_bytes(original)
+            j = runner.Journal(directory)
+            j.record(str(path), original, expected=mutant)
+            path.write_bytes(mutant)
+            j.restore_after_mutation(str(path), original, mutant)
+            self.assertEqual(original, path.read_bytes())
+            mut = runner.Mutation(1, 4, "constant", "1", "3")
+            j.add_result(str(path), mut, True)
+            self.assertIsNone(j.load()[str(path)]["expected_sha256"])
+            # Even an identical value to an earlier mutant may now be an edit.
+            path.write_bytes(mutant)
+            with self.assertRaises(ValueError):
+                j.restore_pending()
+            self.assertEqual(mutant, path.read_bytes())
+            self.assertTrue(os.path.exists(j.path))
+
+    def test_guarded_record_rejects_preexisting_edit(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.py"
+            edited = b"x = 42\n"
+            path.write_bytes(edited)
+            j = runner.Journal(directory)
+            with self.assertRaises(ValueError):
+                j.record(str(path), b"x = 1\n", expected=b"x = 3\n")
+            self.assertEqual(edited, path.read_bytes())
+            self.assertFalse(os.path.exists(j.path))
+
+    def test_guarded_mutant_reverted_during_tests_is_inconclusive(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.py"
+            original, mutant = b"x = 1\n", b"x = 3\n"
+            path.write_bytes(original)
+            j = runner.Journal(directory)
+            j.record(str(path), original, expected=mutant)
+            with self.assertRaises(ValueError):
+                j.restore_after_mutation(str(path), original, mutant)
+            self.assertEqual(original, path.read_bytes())
+            self.assertTrue(os.path.exists(j.path))
+            self.assertEqual([], j.restore_pending())
+
     def test_journal_leaves_untouched_file_alone(self):
         import tempfile
         import io
@@ -629,6 +722,80 @@ class TestJournalRecovery(unittest.TestCase):
         finally:
             import shutil
             shutil.rmtree(d, ignore_errors=True)
+
+
+class TestProjectLock(unittest.TestCase):
+
+    def test_lock_keeps_stable_file_and_noninherited_descriptor(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / runner.LOCK_NAME
+            path.write_bytes(b"existing lock contents")
+            before = path.stat()
+            journal = runner.Journal(root)
+            with runner.ProjectLock(journal) as lock:
+                self.assertFalse(os.get_inheritable(lock.fd))
+            self.assertIsNone(lock.fd)
+            self.assertTrue(os.path.samestat(before, path.stat()))
+            self.assertEqual(b"existing lock contents", path.read_bytes())
+            with runner.ProjectLock(journal):
+                self.assertTrue(os.path.samestat(before, path.stat()))
+
+    def test_lock_failure_never_recovers_active_journal(self):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from vacuity import cli
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lib.py"
+            original = b"def probe():\n    return 1\n"
+            mutant = original.replace(b"return 1", b"return 3")
+            path.write_bytes(original)
+            journal = runner.Journal(directory)
+            journal.record(str(path), original, expected=mutant)
+            path.write_bytes(mutant)
+            before = Path(journal.path).read_bytes()
+            args = cli.build_parser().parse_args(["verify", directory, "--dry-run"])
+            for target, error in (
+                ("vacuity.runner.os.open", PermissionError("fixture permission denied")),
+                ("vacuity.runner.ProjectLock._acquire", OSError("fixture lock unavailable")),
+                ("vacuity.runner.ProjectLock._acquire", ImportError("fixture missing backend")),
+            ):
+                with self.subTest(target=target, error=error):
+                    out = io.StringIO()
+                    with patch(target, side_effect=error), contextlib.redirect_stdout(out):
+                        self.assertEqual(2, cli.cmd_verify(args))
+                    self.assertIn("no recovery or mutations applied", out.getvalue())
+                    self.assertEqual(mutant, path.read_bytes())
+                    self.assertEqual(before, Path(journal.path).read_bytes())
+            # Failing to acquire must not leave our descriptor locked.
+            with runner.ProjectLock(journal):
+                self.assertEqual([str(path)], journal.restore_pending())
+            self.assertEqual(original, path.read_bytes())
+
+    def test_symlink_lock_file_is_refused_unchanged(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "project"
+            root.mkdir()
+            sentinel = base / "sentinel"
+            sentinel.write_bytes(b"fixture only")
+            link = root / runner.LOCK_NAME
+            try:
+                link.symlink_to(sentinel)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links unavailable on this host")
+            with self.assertRaises(runner.ProjectLockError):
+                with runner.ProjectLock(runner.Journal(root)):
+                    self.fail("unsafe project lock acquired")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(b"fixture only", sentinel.read_bytes())
 
 
 class TestReportFormats(unittest.TestCase):

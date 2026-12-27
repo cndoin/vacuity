@@ -78,7 +78,15 @@ def cmd_scan(args) -> int:
 def cmd_verify(args) -> int:
     root = os.path.abspath(args.path)
     journal = runner.Journal(root)
+    try:
+        with runner.ProjectLock(journal):
+            return _cmd_verify_locked(args, root, journal)
+    except runner.ProjectLockError as exc:
+        _emit("project lock unavailable; no recovery or mutations applied: " + str(exc))
+        return 2
 
+
+def _cmd_verify_locked(args, root, journal) -> int:
     try:
         restored = journal.restore_pending()
     except (OSError, ValueError) as exc:
@@ -196,23 +204,21 @@ def cmd_verify(args) -> int:
                 total += 1
                 continue
 
-            # journal BEFORE writing
-            journal.record(path, original_bytes)
+            # Record the exact intended mutant before writing. Recheck the
+            # original after journalling as a concurrent editor may have
+            # changed it while the record was being saved.
+            mutant_bytes = mutated.encode(encoding)
+            if mutant_bytes == original_bytes:
+                continue
+            journal.record(path, original_bytes, expected=mutant_bytes)
             try:
-                journal.validate_source_path(path)
+                journal.require_current(path, original_bytes)
                 with io.open(path, "wb") as fh:
-                    fh.write(mutated.encode(encoding))
+                    fh.write(mutant_bytes)
                 res = runner.run_test_target(target, cwd=root,
                                              timeout=args.timeout)
             finally:
-                journal.validate_source_path(path)
-                with io.open(path, "wb") as fh:
-                    fh.write(original_bytes)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                with io.open(path, "rb") as fh:
-                    if fh.read() != original_bytes:
-                        raise OSError("source restore verification failed: " + path)
+                journal.restore_after_mutation(path, original_bytes, mutant_bytes)
 
             total += 1
             attempted_file += 1

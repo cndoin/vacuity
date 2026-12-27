@@ -14,6 +14,7 @@ in a way that is much easier to miss.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -23,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -438,7 +440,237 @@ if probe()[0] == 1:
                     or restored != source.encode("utf-8")):
                 failures.append("token mutation did not test the intended code: " + out)
 
-    # ---- 9. dry run must not modify anything ----------------------------
+    # ---- 9. an independent edit must never be silently overwritten ------
+    with tempfile.TemporaryDirectory() as fixture:
+        original = b"def probe():\r\n    return 1\r\n"
+        edited = b"def probe():\r\n    return 42  # external fixture edit\r\n"
+        build(fixture, """from pathlib import Path
+import time
+from lib import probe
+def test_probe():
+    if probe() == 3:
+        root = Path(__file__).parents[1]
+        (root / "ready").touch()
+        until = time.monotonic() + 60
+        while not (root / "edited").exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        assert (root / "edited").exists()
+    assert probe() == 1
+""", lib_source=original.decode("ascii"))
+        path = os.path.join(fixture, "lib.py")
+        ready = os.path.join(fixture, "ready")
+        ack = os.path.join(fixture, "edited")
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONPATH"] = ROOT + os.pathsep + fixture
+        proc = subprocess.Popen([sys.executable, "-m", "vacuity", "verify",
+                                 fixture, "--timeout", "90"], cwd=fixture,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=env)
+        try:
+            until = time.monotonic() + 120
+            while (not os.path.exists(ready) and proc.poll() is None and
+                   time.monotonic() < until):
+                time.sleep(0.02)
+            if not os.path.exists(ready):
+                failures.append("external-edit fixture mutant did not start")
+            else:
+                with io.open(path, "rb") as fh:
+                    if fh.read() != original.replace(b"return 1", b"return 3"):
+                        failures.append("external-edit fixture did not see actual mutant")
+                # This parent process, independent of vacuity/pytest, edits
+                # only its own synthetic source while the mutant is running.
+                with io.open(path, "wb") as fh:
+                    fh.write(edited)
+                with io.open(ack, "wb"):
+                    pass
+            stdout, stderr = proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+            failures.append("external-edit fixture timed out")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        out = stdout.decode("utf-8", "replace") + stderr.decode("utf-8", "replace")
+        print("=== independent source edit ===")
+        print(out)
+        journal_path = os.path.join(fixture, ".vacuity-journal.json")
+        with io.open(path, "rb") as fh:
+            current = fh.read()
+        if (proc.returncode != 2 or current != edited or "% caught" in out or
+                "source changed outside" not in out or not os.path.exists(journal_path)):
+            failures.append("independent edit was not preserved: " + out)
+        else:
+            with io.open(journal_path, "rb") as fh:
+                before_journal = fh.read()
+            # A new invocation must also refuse to overwrite the conflict.
+            code, out = run_verify(fixture)
+            print("=== recovery refuses independent edit ===")
+            print(out)
+            with io.open(path, "rb") as fh:
+                current = fh.read()
+            with io.open(journal_path, "rb") as fh:
+                after_journal = fh.read()
+            if (code != 2 or current != edited or before_journal != after_journal or
+                    "journal retained" not in out):
+                failures.append("recovery overwrote an independent edit: " + out)
+
+    # A genuine crash leaves exactly the expected mutant; recovery is still
+    # automatic for that known byte fingerprint.
+    with tempfile.TemporaryDirectory() as fixture:
+        original = b"def probe():\r\n    return 1\r\n"
+        mutant = original.replace(b"return 1", b"return 3")
+        build(fixture, "from lib import probe\ndef test_probe():\n"
+                       "    assert probe() == 1\n", lib_source=mutant.decode("ascii"))
+        path = os.path.join(fixture, "lib.py")
+        journal_path = os.path.join(fixture, ".vacuity-journal.json")
+        with io.open(journal_path, "w", encoding="utf-8") as fh:
+            json.dump({path: {"bytes_b64": base64.b64encode(original).decode("ascii"),
+                              "sha256": hashlib.sha256(original).hexdigest(),
+                              "expected_sha256": hashlib.sha256(mutant).hexdigest()}}, fh)
+        code, out = run_verify(fixture)
+        print("=== exact guarded recovery ===")
+        print(out)
+        with io.open(path, "rb") as fh:
+            current = fh.read()
+        if (code != 0 or current != original or "restored 1 file(s)" not in out or
+                os.path.exists(journal_path)):
+            failures.append("known mutant recovery failed: " + out)
+
+    # ---- 10. two cooperating CLI processes cannot share active recovery --
+    with tempfile.TemporaryDirectory() as fixture:
+        original = b"def probe():\r\n    return 1\r\n"
+        mutant = original.replace(b"return 1", b"return 3")
+        build(fixture, """from pathlib import Path
+import time
+from lib import probe
+def test_probe():
+    if probe() == 3:
+        root = Path(__file__).parents[1]
+        (root / "ready").touch()
+        until = time.monotonic() + 60
+        while not (root / "resume").exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        assert (root / "resume").exists()
+    assert probe() == 1
+""", lib_source=original.decode("ascii"))
+        path = os.path.join(fixture, "lib.py")
+        journal_path = os.path.join(fixture, ".vacuity-journal.json")
+        lock_path = os.path.join(fixture, ".vacuity.lock")
+        ready = os.path.join(fixture, "ready")
+        resume = os.path.join(fixture, "resume")
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONPATH"] = ROOT + os.pathsep + fixture
+        cmd = [sys.executable, "-m", "vacuity", "verify", fixture, "--timeout", "90"]
+        first = subprocess.Popen(cmd, cwd=fixture, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        lock_identity = None
+        try:
+            until = time.monotonic() + 120
+            while (not os.path.exists(ready) and first.poll() is None and
+                   time.monotonic() < until):
+                time.sleep(0.02)
+            if not os.path.exists(ready):
+                failures.append("concurrent fixture mutant did not start")
+            else:
+                with io.open(path, "rb") as fh:
+                    if fh.read() != mutant:
+                        failures.append("concurrent fixture did not see actual mutant")
+                with io.open(journal_path, "rb") as fh:
+                    before_journal = fh.read()
+                lock_identity = os.stat(lock_path)
+                for extra in (["--dry-run"], []):
+                    second = subprocess.run(cmd + extra, cwd=fixture, env=env,
+                                            capture_output=True, timeout=30)
+                    second_out = (second.stdout + second.stderr).decode("utf-8", "replace")
+                    print("=== concurrent verifier %s ===" % ("dry-run" if extra else "normal"))
+                    print(second_out)
+                    with io.open(path, "rb") as fh:
+                        current = fh.read()
+                    if os.path.exists(journal_path):
+                        with io.open(journal_path, "rb") as fh:
+                            current_journal = fh.read()
+                    else:
+                        current_journal = None
+                    if (second.returncode != 2 or current != mutant or
+                            current_journal != before_journal or
+                            "no recovery or mutations applied" not in second_out):
+                        failures.append("second verifier touched active source/journal: " + second_out)
+                with io.open(resume, "wb"):
+                    pass
+            stdout, stderr = first.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            first.kill()
+            stdout, stderr = first.communicate()
+            failures.append("concurrent fixture timed out")
+        finally:
+            if first.poll() is None:
+                first.kill()
+                first.wait()
+        first_out = (stdout + stderr).decode("utf-8", "replace")
+        print("=== first verifier finishes ===")
+        print(first_out)
+        with io.open(path, "rb") as fh:
+            current = fh.read()
+        if (first.returncode != 0 or current != original or os.path.exists(journal_path) or
+                "1 mutation(s), 1 caught" not in first_out):
+            failures.append("first verifier did not finish normally: " + first_out)
+        else:
+            third = subprocess.run(cmd + ["--dry-run"], cwd=fixture, env=env,
+                                   capture_output=True, timeout=30)
+            third_out = (third.stdout + third.stderr).decode("utf-8", "replace")
+            print("=== lock reused after first verifier ===")
+            print(third_out)
+            if (third.returncode != 0 or lock_identity is None or not os.path.exists(lock_path) or
+                    not os.path.samestat(lock_identity, os.stat(lock_path))):
+                failures.append("project lock was not reusable: " + third_out)
+
+    # A terminated process holding only the lock must leave a reusable file,
+    # not a permanent stale lock that blocks a later legitimate recovery.
+    with tempfile.TemporaryDirectory() as fixture:
+        build(fixture, GOOD_TESTS)
+        ready = os.path.join(fixture, "holder-ready")
+        lock_path = os.path.join(fixture, ".vacuity.lock")
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONPATH"] = ROOT + os.pathsep + fixture
+        script = ("import sys,time; from pathlib import Path; "
+                  "from vacuity.runner import Journal,ProjectLock; "
+                  "lock=ProjectLock(Journal(sys.argv[1])); lock.__enter__(); "
+                  "Path(sys.argv[2]).touch(); time.sleep(120)")
+        holder = subprocess.Popen([sys.executable, "-c", script, fixture, ready],
+                                  cwd=fixture, env=env)
+        try:
+            until = time.monotonic() + 30
+            while (not os.path.exists(ready) and holder.poll() is None and
+                   time.monotonic() < until):
+                time.sleep(0.02)
+            if not os.path.exists(ready):
+                failures.append("standalone lock holder did not acquire lock")
+            else:
+                identity = os.stat(lock_path)
+                cmd = [sys.executable, "-m", "vacuity", "verify", fixture, "--dry-run"]
+                blocked = subprocess.run(cmd, cwd=fixture, env=env, capture_output=True, timeout=30)
+                print("=== lock held by independent process ===")
+                print((blocked.stdout + blocked.stderr).decode("utf-8", "replace"))
+                if blocked.returncode != 2:
+                    failures.append("independent holder did not block CLI")
+        finally:
+            if holder.poll() is None:
+                holder.terminate()
+                holder.wait(timeout=30)
+        if os.path.exists(ready):
+            released = subprocess.run(cmd, cwd=fixture, env=env, capture_output=True, timeout=30)
+            print("=== lock reused after holder termination ===")
+            print((released.stdout + released.stderr).decode("utf-8", "replace"))
+            if (released.returncode != 0 or not os.path.exists(lock_path) or
+                    not os.path.samestat(identity, os.stat(lock_path))):
+                failures.append("OS did not release stable lock after holder termination")
+
+    # ---- 11. dry run must not modify anything ----------------------------
     dry = tempfile.mkdtemp()
     try:
         # A red suite must still be able to inspect the planned mutations.

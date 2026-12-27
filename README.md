@@ -157,6 +157,12 @@ that cannot be located exactly or parsed are skipped.
 
 `verify` rewrites your source files. That is a serious thing for a tool to do, so:
 
+- each `verify` (including recovery and dry-run) first acquires a non-blocking
+  OS lock for its selected project root. A second verifier or unavailable
+  locking fails closed before accessing the recovery journal or mutating source.
+  The empty `.vacuity.lock` file remains between runs; the OS releases the lock
+  on process exit. Ignore it in version control and do not remove it while a
+  verifier may be running.
 - every mutation is **journalled to disk and fsynced before it is applied**
 - original bytes (including CRLF, LF, UTF-8 BOM and Latin-1) are preserved,
   hashed and verified when recovering; invalid journals are retained
@@ -165,18 +171,29 @@ that cannot be located exactly or parsed are skipped.
 - journal recovery validates all paths against the selected project before any
   restoration; linked or non-regular source files and outside paths are refused.
   The journal is retained on rejection.
-- a timeout, crash, or Ctrl-C restores before propagating
-- a killed run leaves a journal; the next run restores from it before doing
-  anything else
+- before mutation and restoration, current bytes are checked against the
+  original and exact intended mutant respectively. An unexpected change,
+  missing file, or partial write stops verification without a score, retains
+  the recovery journal, and does not overwrite the current file
+- a timeout, crash, or Ctrl-C restores before propagating if the file still
+  contains the exact expected mutant
+- a killed run leaves a journal; the next run restores an exact known mutant
+  before doing anything else and refuses a conflicting edit
 - `--dry-run` lists what would be mutated without applying new mutations
   (pending recovery still runs first)
 
 Run against a private working copy without concurrent source or filesystem
-changes. Path validation is a fail-closed check, not an atomic filesystem
-sandbox against a process replacing path components during verification.
+changes. The lock coordinates cooperating versions of vacuity using the same
+selected root; it does not protect overlapping roots, editors, other tools,
+or filesystems without reliable cross-process locking. Path validation and
+byte checks are fail-closed checks, not an atomic filesystem sandbox against
+a process replacing path components during verification.
 
-Old text-only journals remain readable, but cannot recover original bytes
-already lost by older versions' newline/encoding conversion.
+Old journals without an intended-mutant checksum retain legacy recovery
+behavior; they cannot distinguish an external edit from a mutant. Old text-only
+journals also cannot recover original bytes already lost by older versions'
+newline/encoding conversion. If recovery reports a conflict, keep the journal
+and current source separately and reconcile them manually before rerunning.
 
 The journal mechanism exists because I wrote a mutation tool that got killed
 mid-run and left a source file corrupted. That is a real failure mode, not a
