@@ -147,6 +147,12 @@ tool mutated them, and produced a 40%-caught score that was mostly
 `M_DEFAULT = 1.0` and `width=900` repeated across modules — technically true,
 practically worthless, and it buried the real findings.
 
+Mutation locations are matched against full Python tokens at their AST source
+coordinates. A comparison or boolean operator is located between its adjacent
+operands, not by searching inside their strings. Numeric mutations replace the
+entire literal (including forms such as `1_000` and `0x10`), and candidates
+that cannot be located exactly or parsed are skipped.
+
 ## Safety
 
 `verify` rewrites your source files. That is a serious thing for a tool to do, so:
@@ -156,11 +162,18 @@ practically worthless, and it buried the real findings.
   hashed and verified when recovering; invalid journals are retained
 - unsupported or non-round-tripping encodings are skipped with an incomplete
   verification result instead of replacing characters or rewriting source
+- journal recovery validates all paths against the selected project before any
+  restoration; linked or non-regular source files and outside paths are refused.
+  The journal is retained on rejection.
 - a timeout, crash, or Ctrl-C restores before propagating
 - a killed run leaves a journal; the next run restores from it before doing
   anything else
 - `--dry-run` lists what would be mutated without applying new mutations
   (pending recovery still runs first)
+
+Run against a private working copy without concurrent source or filesystem
+changes. Path validation is a fail-closed check, not an atomic filesystem
+sandbox against a process replacing path components during verification.
 
 Old text-only journals remain readable, but cannot recover original bytes
 already lost by older versions' newline/encoding conversion.

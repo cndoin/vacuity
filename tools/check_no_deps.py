@@ -19,8 +19,8 @@ import sys
 
 ALLOWED = frozenset([
     # stdlib modules this package actually uses
-    "__future__", "argparse", "ast", "base64", "binascii", "codecs", "enum", "hashlib", "io", "json", "os",
-    "re", "shutil", "subprocess", "sys", "tempfile", "time", "tokenize", "typing",
+    "__future__", "argparse", "ast", "base64", "binascii", "bisect", "codecs", "enum", "hashlib", "io", "json", "os",
+    "re", "shutil", "stat", "subprocess", "sys", "tempfile", "time", "tokenize", "typing",
     "pathlib", "collections", "copy", "dataclasses", "inspect", "textwrap", "traceback",
 ])
 

@@ -275,6 +275,83 @@ class TestMutationGeneration(unittest.TestCase):
         self.assertEqual(source.replace("return 1", "return 3"),
                          runner.apply_mutation(source, mutations[0]))
 
+    def test_operator_mutations_do_not_change_operand_strings(self):
+        cases = [
+            ("def f(value):\n    return '<' < value\n",
+             "def f(value):\n    return '<' <= value\n", "compare"),
+            ("def f(flag):\n    return 'and' and flag\n",
+             "def f(flag):\n    return 'and' or flag\n", "boolean"),
+            ("def f(value):\n    return ('é<') < value\n",
+             "def f(value):\n    return ('é<') <= value\n", "compare"),
+        ]
+        for source, expected, kind in cases:
+            with self.subTest(source=source):
+                muts = runner.mutations_for_source(source)
+                self.assertEqual(1, len(muts))
+                self.assertEqual(kind, muts[0].kind)
+                self.assertEqual(expected, runner.apply_mutation(source, muts[0]))
+
+    def test_numeric_literals_replace_complete_token(self):
+        cases = [
+            ("1_000", "1001"), ("0x10", "17"), ("0o10", "9"),
+            ("0b1010", "11"), ("1e2", "101.0"), (".5", "1.5"),
+            ("3.", "4.0"), ("-1", "-3"), ("-0x10", "-17"),
+        ]
+        for before, after in cases:
+            with self.subTest(before=before):
+                source = "def f():\n    return %s\n" % before
+                muts = runner.mutations_for_source(source)
+                self.assertEqual(1, len(muts))
+                self.assertEqual(before.lstrip("-"), muts[0].before)
+                self.assertEqual("def f():\n    return %s\n" % after,
+                                 runner.apply_mutation(source, muts[0]))
+
+    def test_numeric_token_does_not_fall_through_to_next_operand(self):
+        source = "def f():\n    return 0x10 + 16\n"
+        muts = runner.mutations_for_source(source)
+        self.assertEqual(["0x10", "16"], [m.before for m in muts])
+        self.assertEqual(["def f():\n    return 17 + 16\n",
+                          "def f():\n    return 0x10 + 17\n"],
+                         [runner.apply_mutation(source, m) for m in muts])
+
+    def test_ordinary_chain_and_multiline_operator_ranges(self):
+        cases = [
+            ("def f(a,b):\n    return a in b\n",
+             "def f(a,b):\n    return a not in b\n"),
+            ("def f(a,b):\n    return a is b\n",
+             "def f(a,b):\n    return a is not b\n"),
+            ("def f(a,b):\n    return a not  in b\n",
+             "def f(a,b):\n    return a in b\n"),
+            ("def f(a,b):\n    return a is    not b\n",
+             "def f(a,b):\n    return a is b\n"),
+            ("def f(a,b,c):\n    return a != b < c\n",
+             "def f(a,b,c):\n    return a == b < c\n"),
+            ("def f(a,b,c):\n    return a < b < c\n",
+             "def f(a,b,c):\n    return a <= b < c\n"),
+            ("def f(a,b):\n    return (a\n            < b)\n",
+             "def f(a,b):\n    return (a\n            <= b)\n"),
+            ("def f(a,b):\n    return (a\n            and b)\n",
+             "def f(a,b):\n    return (a\n            or b)\n"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                muts = runner.mutations_for_source(source)
+                self.assertEqual(1, len(muts))
+                self.assertEqual(expected, runner.apply_mutation(source, muts[0]))
+
+    def test_multiline_multiword_operator_is_skipped(self):
+        source = "def f(a,b):\n    return (a is\n            not b)\n"
+        self.assertEqual([], runner.mutations_for_source(source))
+
+    def test_stale_coordinate_does_not_search_later_on_line(self):
+        source = "def f():\n    return 1\n"
+        stale = runner.Mutation(2, 0, "constant", "1", "3")
+        self.assertEqual(source, runner.apply_mutation(source, stale))
+
+    def test_rounded_or_infinite_float_is_not_a_mutation(self):
+        source = "def f():\n    return 1e308, 1e309\n"
+        self.assertEqual([], runner.mutations_for_source(source))
+
     def test_module_level_constants_are_not_mutated(self):
         # a default like M_DEFAULT is overridden by every caller; reporting its
         # survivor as an untested branch is noise
@@ -447,6 +524,95 @@ class TestJournalRecovery(unittest.TestCase):
             j = runner.Journal(directory)
             self.assertTrue(os.path.exists(j.path))
             self.assertEqual([], j.restore_pending())
+            self.assertFalse(os.path.exists(j.path))
+
+    def test_recovery_validates_all_paths_before_writing_any(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "project"
+            other = base / "project-other"
+            root.mkdir()
+            other.mkdir()
+            inside, outside = root / "a.py", other / "b.py"
+            inside.write_bytes(b"inside")
+            outside.write_bytes(b"outside")
+            saved = {"text": "fixture", "sha256": hashlib.sha256(b"fixture").hexdigest()}
+            journal = runner.Journal(root)
+            for invalid in (str(outside), "a.py", str(root / ".." / "project" / "a.py"),
+                            str(root / "note.txt")):
+                with self.subTest(invalid=invalid):
+                    journal.save({str(inside): saved, invalid: saved})
+                    journal_before = Path(journal.path).read_bytes()
+                    with self.assertRaises(ValueError):
+                        journal.restore_pending()
+                    self.assertEqual(b"inside", inside.read_bytes())
+                    self.assertEqual(b"outside", outside.read_bytes())
+                    self.assertEqual(journal_before, Path(journal.path).read_bytes())
+
+    def test_linked_recovery_and_staging_paths(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "project"
+            root.mkdir()
+            target = base / "sentinel.py"
+            target.write_bytes(b"outside")
+            link = root / "b.py"
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links unavailable on this host")
+            j = runner.Journal(root)
+            saved = {"text": "fixture", "sha256": hashlib.sha256(b"fixture").hexdigest()}
+            j.save({str(link): saved})
+            before = Path(j.path).read_bytes()
+            with self.assertRaises(ValueError):
+                j.restore_pending()
+            self.assertEqual(before, Path(j.path).read_bytes())
+            self.assertEqual(b"outside", target.read_bytes())
+            # A symlink at the old fixed temporary filename must not be followed.
+            tmp_link = Path(j.path + ".tmp")
+            tmp_link.symlink_to(target)
+            j.save({})
+            self.assertEqual(b"outside", target.read_bytes())
+            self.assertTrue(tmp_link.is_symlink())
+            Path(j.path).unlink()
+            Path(j.path).symlink_to(target)
+            with self.assertRaises(ValueError):
+                j.load()
+            self.assertEqual(b"outside", target.read_bytes())
+
+    def test_linked_parent_and_hardlink_fail_closed(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root, outside = base / "project", base / "outside"
+            root.mkdir()
+            outside.mkdir()
+            sentinel = outside / "fixture.py"
+            sentinel.write_bytes(b"sentinel")
+            j = runner.Journal(root)
+            link = root / "alias"
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links unavailable on this host")
+            with self.assertRaises(ValueError):
+                j.record(str(link / "fixture.py"), b"sentinel")
+            hard = root / "hard.py"
+            try:
+                os.link(sentinel, hard)
+            except (OSError, NotImplementedError):
+                self.skipTest("hard links unavailable on this host")
+            with self.assertRaises(ValueError):
+                j.record(str(hard), b"sentinel")
+            self.assertEqual(b"sentinel", sentinel.read_bytes())
             self.assertFalse(os.path.exists(j.path))
 
     def test_journal_leaves_untouched_file_alone(self):

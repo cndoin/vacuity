@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import base64
 import binascii
+import bisect
 import codecs
 import hashlib
 import io
@@ -31,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -101,7 +103,7 @@ class _Mutator(ast.NodeVisitor):
     """
 
     def __init__(self):
-        self.found: List[Tuple[str, int, int, str, str]] = []
+        self.found: List[Tuple[str, ast.AST, str, str, Optional[ast.AST], Optional[ast.AST]]] = []
         self._fn_depth = 0
 
     def visit_FunctionDef(self, node):
@@ -129,10 +131,9 @@ class _Mutator(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node):
         self.visit_FunctionDef(node)
 
-    def _record(self, kind, node, before, after):
+    def _record(self, kind, node, before, after, left=None, right=None):
         if self._fn_depth > 0:
-            self.found.append((kind, node.lineno, node.col_offset,
-                               before, after))
+            self.found.append((kind, node, before, after, left, right))
 
     def visit_Constant(self, node):
         if isinstance(node.value, bool):
@@ -142,22 +143,30 @@ class _Mutator(ast.NodeVisitor):
                 new = node.value + 2
             else:
                 new = node.value + 1
-            self._record("constant", node, repr(node.value), repr(new))
+            # Very large floats may not change when incremented, and some
+            # huge hexadecimal integers cannot be converted to decimal text.
+            if new != node.value:
+                try:
+                    self._record("constant", node, "", repr(new))
+                except ValueError:
+                    pass
         self.generic_visit(node)
 
     def visit_Compare(self, node):
         for i, op in enumerate(node.ops):
             flip = _COMPARE_FLIP.get(type(op))
             if flip is not None and i < len(node.comparators):
+                left = node.left if i == 0 else node.comparators[i - 1]
                 self._record("compare", node, _op_symbol(op),
-                             _op_symbol(flip()))
+                             _op_symbol(flip()), left, node.comparators[i])
                 break
         self.generic_visit(node)
 
     def visit_BoolOp(self, node):
         self._record("boolean", node,
                      "and" if isinstance(node.op, ast.And) else "or",
-                     "or" if isinstance(node.op, ast.And) else "and")
+                     "or" if isinstance(node.op, ast.And) else "and",
+                     node.values[0], node.values[1])
         self.generic_visit(node)
 
 
@@ -193,48 +202,105 @@ def _source_lines(source: str) -> List[str]:
     return re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", source)
 
 
+def _node_position(node: ast.AST, lines: List[str], end=False):
+    """Convert AST's UTF-8 byte columns to tokenize's character columns."""
+    row = getattr(node, "end_lineno" if end else "lineno", None)
+    col = getattr(node, "end_col_offset" if end else "col_offset", None)
+    if row is None or col is None or not (1 <= row <= len(lines)):
+        return None
+    encoded = lines[row - 1].encode("utf-8")
+    if not (0 <= col <= len(encoded)):
+        return None
+    try:
+        return row, len(encoded[:col].decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+
+
 def mutations_for_source(source: str) -> List[Mutation]:
     try:
         tree = ast.parse(source)
-    except SyntaxError:
+        # Normalize newline characters only for tokenize. Preserve original
+        # source lines and byte-exact recovery when applying the mutation.
+        lexical_source = source.replace("\r\n", "\n").replace("\r", "\n")
+        insignificant = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+                         tokenize.DEDENT, tokenize.COMMENT, tokenize.ENDMARKER}
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(lexical_source).readline)
+                  if t.type not in insignificant]
+    except (SyntaxError, tokenize.TokenError, UnicodeError, ValueError):
         return []
 
     mutator = _Mutator()
     mutator.visit(tree)
-
-    out = []
     lines = _source_lines(source)
-    for kind, lineno, col, before, after in mutator.found:
-        if not (1 <= lineno <= len(lines)):
+    starts = [t.start for t in tokens]
+    number_at = {t.start: t for t in tokens if t.type == tokenize.NUMBER}
+    out = []
+
+    for kind, node, before, after, left, right in mutator.found:
+        if kind == "constant":
+            # Match the entire NUMBER token to the exact AST Constant span.
+            # repr(value) is not the source spelling for 0x10, 1_000, 1e2, etc.
+            start = _node_position(node, lines)
+            end = _node_position(node, lines, end=True)
+            tok = number_at.get(start)
+            if tok is None or tok.end != end:
+                continue
+            before = tok.string
+        else:
+            # The AST Compare or BoolOp begins at the left operand, not its
+            # operator. Inspect only the gap between the adjacent operands,
+            # never any token inside an operand or a string literal.
+            gap_start = _node_position(left, lines, end=True)
+            gap_end = _node_position(right, lines)
+            if gap_start is None or gap_end is None or gap_start >= gap_end:
+                continue
+            low = bisect.bisect_left(starts, gap_start)
+            high = bisect.bisect_left(starts, gap_end)
+            operators = [t for t in tokens[low:high]
+                         if not (t.type == tokenize.OP and t.string in ("(", ")"))]
+            expected = before.split()
+            if ([t.string for t in operators] != expected or
+                    any(t.type not in (tokenize.NAME, tokenize.OP) for t in operators) or
+                    any(t.end > gap_end for t in operators)):
+                continue
+            start, end = operators[0].start, operators[-1].end
+            # Multiword operators must occupy one physical line. If the range
+            # cannot be proven exactly, do not generate a mutation.
+            if start[0] != end[0]:
+                continue
+            before = lines[start[0] - 1][start[1]:end[1]]
+        if start is None or end is None or start[0] != end[0]:
             continue
-        line = lines[lineno - 1]
-        # AST columns are UTF-8 byte offsets, even when the original file is
-        # Latin-1. Convert them to indices into the decoded source string.
-        col = len(line.encode("utf-8")[:col].decode("utf-8"))
-        # only mutate if the token is actually at/near that column, so a stale
-        # coordinate cannot rewrite an unrelated part of the line
-        window = line[col:col + 40] if col < len(line) else ""
-        if kind == "constant" and before not in window:
+        lineno, col = start
+        if lines[lineno - 1][col:end[1]] != before:
             continue
-        if kind == "compare" and before not in window:
+        mutation = Mutation(lineno, col, kind, before, after)
+        changed = apply_mutation(source, mutation)
+        if changed == source:
             continue
-        if kind == "boolean" and before not in window:
+        try:
+            # Never report an invalid edit as a test catching a real defect.
+            ast.parse(changed)
+        except (SyntaxError, ValueError):
             continue
-        out.append(Mutation(lineno, col, kind, before, after))
+        out.append(mutation)
     return out
 
 
 def apply_mutation(source: str, mutation: Mutation) -> str:
     lines = _source_lines(source)
     idx = mutation.lineno - 1
-    line = lines[idx]
-    head, tail = line[:mutation.col], line[mutation.col:]
-    # replace the first occurrence at or after the recorded column, which keeps
-    # the mutation on the intended operator rather than an earlier one
-    pos = tail.find(mutation.before)
-    if pos < 0:
+    col = mutation.col
+    if not (0 <= idx < len(lines) and 0 <= col <= len(lines[idx])):
         return source
-    lines[idx] = head + tail[:pos] + mutation.after + tail[pos + len(mutation.before):]
+    line = lines[idx]
+    end = col + len(mutation.before)
+    # The generated coordinates point at the exact token. If stale, fail
+    # closed rather than searching elsewhere on the line for a matching text.
+    if not mutation.before or line[col:end] != mutation.before:
+        return source
+    lines[idx] = line[:col] + mutation.after + line[end:]
     return "".join(lines)
 
 
@@ -250,9 +316,60 @@ class Journal(object):
     """
 
     def __init__(self, root):
-        self.path = os.path.join(str(root), JOURNAL_NAME)
+        self.root = os.path.abspath(root)
+        self.real_root = os.path.realpath(self.root)
+        self.path = os.path.join(self.root, JOURNAL_NAME)
+
+    @staticmethod
+    def _within(root: str, path: str) -> bool:
+        try:
+            return os.path.normcase(os.path.commonpath([root, path])) == os.path.normcase(root)
+        except ValueError:
+            # Paths on different Windows drives cannot share a project root.
+            return False
+
+    def _validate_path(self, path: str) -> str:
+        """Fail closed on paths outside this run's selected project tree."""
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ValueError("journal/source path must be absolute")
+        # Old and new CLI journals use normalized absolute source paths. Do
+        # not interpret untrusted relative traversal or ambiguous aliases.
+        root_drive = os.path.splitdrive(self.root)[0]
+        path_drive = os.path.splitdrive(path)[0]
+        if os.path.normcase(root_drive) != os.path.normcase(path_drive):
+            raise ValueError("journal/source path has a different or missing drive: " + path)
+        parts = path.replace(os.altsep, os.sep).split(os.sep) if os.altsep else path.split(os.sep)
+        if ".." in parts:
+            raise ValueError("journal/source path contains parent traversal: " + path)
+        normalized = os.path.abspath(path)
+        if (os.path.normcase(normalized) == os.path.normcase(self.root) or
+                not self._within(self.root, normalized) or
+                os.path.normcase(os.path.realpath(self.root)) != os.path.normcase(self.real_root) or
+                not self._within(self.real_root, os.path.realpath(normalized))):
+            raise ValueError("journal/source path outside project root: " + path)
+
+        # A symlink (even an internal one) can change its target between
+        # verification and restoration. Refuse linked descendants, but allow
+        # the user to select the project root itself through a symlink.
+        current = normalized
+        while os.path.normcase(current) != os.path.normcase(self.root):
+            if os.path.islink(current):
+                raise ValueError("journal/source path is a symbolic link: " + path)
+            current = os.path.dirname(current)
+        if os.path.lexists(normalized):
+            info = os.stat(normalized)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                raise ValueError("journal/source path is not an independent regular file: " + path)
+        return normalized
+
+    def validate_source_path(self, path: str) -> str:
+        path = self._validate_path(path)
+        if not path.endswith(".py"):
+            raise ValueError("journal/source path is not a Python source file: " + path)
+        return path
 
     def load(self) -> dict:
+        self._validate_path(self.path)
         try:
             with io.open(self.path, "r", encoding="utf-8") as fh:
                 return json.load(fh)
@@ -260,14 +377,26 @@ class Journal(object):
             return {}
 
     def save(self, data: dict) -> None:
-        tmp = self.path + ".tmp"
-        with io.open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=1, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.path)
+        self._validate_path(self.path)
+        # A unique, exclusively created temporary file avoids following a
+        # pre-existing .vacuity-journal.json.tmp symlink when staging the journal.
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=self.root, prefix=JOURNAL_NAME + ".",
+                                             suffix=".tmp", delete=False) as fh:
+                tmp = fh.name
+                json.dump(data, fh, indent=1, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._validate_path(self.path)
+            os.replace(tmp, self.path)
+        finally:
+            if tmp is not None and os.path.exists(tmp):
+                os.remove(tmp)
 
     def record(self, path: str, original) -> None:
+        path = self.validate_source_path(path)
         data = self.load()
         if path not in data:
             # Retain the old text-call API; new verification always passes
@@ -283,6 +412,7 @@ class Journal(object):
     def add_result(self, path: str, mutation: Mutation,
                    caught: Optional[bool], returncode: Optional[int] = None) -> None:
         """Record a proven result, or caught=None for an inconclusive run."""
+        path = self.validate_source_path(path)
         data = self.load()
         entry = data.setdefault(path, {})
         result = {"line": mutation.lineno, "kind": mutation.kind,
@@ -294,6 +424,7 @@ class Journal(object):
         self.save(data)
 
     def clear(self) -> None:
+        self._validate_path(self.path)
         try:
             os.remove(self.path)
         except FileNotFoundError:
@@ -307,7 +438,13 @@ class Journal(object):
         validated = []
         # Validate all original bytes before changing even one file. A corrupt
         # or incomplete journal must remain on disk for manual recovery.
+        seen = set()
         for path, entry in data.items():
+            path = self.validate_source_path(path)
+            canonical = os.path.normcase(path)
+            if canonical in seen:
+                raise ValueError("duplicate journal/source path: " + path)
+            seen.add(canonical)
             if not isinstance(entry, dict):
                 raise ValueError("invalid journal entry: " + path)
             try:
@@ -327,6 +464,7 @@ class Journal(object):
 
         restored = []
         for path, original, legacy in validated:
+            self.validate_source_path(path)
             try:
                 with io.open(path, "rb") as fh:
                     current = fh.read()
@@ -339,6 +477,7 @@ class Journal(object):
                 if current.replace(b"\r\n", b"\n").replace(b"\r", b"\n") == original:
                     continue
             if current != original:
+                self.validate_source_path(path)
                 with io.open(path, "wb") as fh:
                     fh.write(original)
                     fh.flush()

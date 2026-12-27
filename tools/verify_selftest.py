@@ -14,6 +14,7 @@ in a way that is much easier to miss.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -352,7 +353,92 @@ if probe()[0] == 1:
                 os.path.exists(os.path.join(fixture, ".vacuity-journal.json"))):
             failures.append("unsupported source was not safely skipped: " + out)
 
-    # ---- 7. dry run must not modify anything ----------------------------
+    # ---- 7. recovery cannot modify files outside the selected root -------
+    for kind in ("absolute outside", "symlink outside", "legacy inside",
+                 "source discovery symlink"):
+        with tempfile.TemporaryDirectory() as fixture:
+            root = os.path.join(fixture, "project")
+            os.makedirs(root)
+            build(root, "from lib import probe\ndef test_probe():\n"
+                        "    assert probe() == 1\n",
+                        lib_source="def probe():\n    return 1\n")
+            inside = os.path.join(root, "lib.py")
+            outside = os.path.join(fixture, "outside.py")
+            with io.open(outside, "wb") as fh:
+                fh.write(b"outside-sentinel")
+            with io.open(inside, "rb") as fh:
+                original = fh.read()
+            if kind in ("symlink outside", "source discovery symlink"):
+                candidate = os.path.join(root, "z.py")
+                try:
+                    os.symlink(outside, candidate)
+                except (OSError, NotImplementedError):
+                    print("SKIP boundary %s: symlinks unavailable" % kind)
+                    continue
+            elif kind == "legacy inside":
+                candidate = inside
+                with io.open(inside, "wb") as fh:
+                    fh.write(original.replace(b"return 1", b"return 3"))
+            else:
+                candidate = outside
+            journal_path = os.path.join(root, ".vacuity-journal.json")
+            if kind != "source discovery symlink":
+                saved = {"text": original.decode("ascii"),
+                         "sha256": hashlib.sha256(original).hexdigest()}
+                with io.open(journal_path, "w", encoding="utf-8") as fh:
+                    json.dump({inside: saved, candidate: saved}, fh)
+                with io.open(journal_path, "rb") as fh:
+                    before_journal = fh.read()
+            code, out = run_verify(root)
+            print("=== project boundary %s ===" % kind)
+            print(out)
+            with io.open(inside, "rb") as fh:
+                restored = fh.read()
+            with io.open(outside, "rb") as fh:
+                sentinel = fh.read()
+            if restored != original or sentinel != b"outside-sentinel":
+                failures.append("boundary %s changed protected fixture bytes" % kind)
+            if kind == "legacy inside":
+                if code != 0 or "restored 1 file(s)" not in out or os.path.exists(journal_path):
+                    failures.append("valid legacy recovery failed: " + out)
+            elif kind == "source discovery symlink":
+                if code != 2 or "unsafe source path" not in out or os.path.exists(journal_path):
+                    failures.append("unsafe source discovery was not stopped: " + out)
+            else:
+                if code != 2 or "journal retained" not in out or not os.path.exists(journal_path):
+                    failures.append("unsafe journal was not retained: " + out)
+                else:
+                    with io.open(journal_path, "rb") as fh:
+                        if fh.read() != before_journal:
+                            failures.append("unsafe journal was rewritten")
+
+    # ---- 8. exact operator and numeric token boundaries ------------------
+    cases = (
+        ("compare string", "def probe(value):\n    return '<' < value\n",
+         "assert probe('<') is False"),
+        ("boolean string", "def probe(flag):\n    return 'and' and flag\n",
+         "assert probe(False) is False"),
+        ("underscore literal", "def probe():\n    return 1_000\n",
+         "assert probe() == 1000"),
+        ("hex literal", "def probe():\n    return 0x10\n",
+         "assert probe() == 16"),
+        ("binary literal", "def probe():\n    return 0b1010\n",
+         "assert probe() == 10"),
+    )
+    for label, source, assertion in cases:
+        with tempfile.TemporaryDirectory() as fixture:
+            build(fixture, "from lib import probe\ndef test_probe():\n    " +
+                  assertion + "\n", lib_source=source)
+            code, out = run_verify(fixture)
+            print("=== exact token %s ===" % label)
+            print(out)
+            with io.open(os.path.join(fixture, "lib.py"), "rb") as fh:
+                restored = fh.read()
+            if (code != 0 or "1 mutation(s), 1 caught, 0 survived, 0 inconclusive" not in out
+                    or restored != source.encode("utf-8")):
+                failures.append("token mutation did not test the intended code: " + out)
+
+    # ---- 9. dry run must not modify anything ----------------------------
     dry = tempfile.mkdtemp()
     try:
         # A red suite must still be able to inspect the planned mutations.

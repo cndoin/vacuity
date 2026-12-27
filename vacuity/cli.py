@@ -107,7 +107,13 @@ def cmd_verify(args) -> int:
                 continue
             if name == "conftest.py":
                 continue
-            sources.append(os.path.join(dirpath, name))
+            path = os.path.join(dirpath, name)
+            try:
+                journal.validate_source_path(path)
+            except (OSError, ValueError) as exc:
+                _emit("unsafe source path; no mutations applied: " + str(exc))
+                return 2
+            sources.append(path)
 
     if not sources:
         _emit("no non-test python files under " + root)
@@ -166,6 +172,7 @@ def cmd_verify(args) -> int:
     for path in sources:
         rel = os.path.relpath(path, root)
         try:
+            journal.validate_source_path(path)
             original_bytes, original, encoding = runner.read_source(path)
         except (OSError, SyntaxError, LookupError, ValueError) as exc:
             _emit("  SKIPPED %s: cannot safely read source: %s" % (rel, exc))
@@ -192,11 +199,13 @@ def cmd_verify(args) -> int:
             # journal BEFORE writing
             journal.record(path, original_bytes)
             try:
+                journal.validate_source_path(path)
                 with io.open(path, "wb") as fh:
                     fh.write(mutated.encode(encoding))
                 res = runner.run_test_target(target, cwd=root,
                                              timeout=args.timeout)
             finally:
+                journal.validate_source_path(path)
                 with io.open(path, "wb") as fh:
                     fh.write(original_bytes)
                     fh.flush()
