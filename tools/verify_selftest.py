@@ -69,10 +69,10 @@ def test_adult_obvious():
 '''
 
 
-def build(root, tests_source):
+def build(root, tests_source, lib_source=LIB):
     with io.open(os.path.join(root, "lib.py"), "w", encoding="utf-8",
                  newline="") as fh:
-        fh.write(LIB)
+        fh.write(lib_source)
     os.makedirs(os.path.join(root, "tests"), exist_ok=True)
     with io.open(os.path.join(root, "tests", "test_lib.py"), "w", encoding="utf-8",
                  newline="") as fh:
@@ -168,7 +168,48 @@ def main():
     finally:
         shutil.rmtree(broken, ignore_errors=True)
 
-    # ---- 4. dry run must not modify anything ----------------------------
+    # ---- 4. a green baseline can still yield inconclusive mutant runs ---
+    # A mutation of the first tuple item prevents pytest collection entirely.
+    # Mutation of the second item is genuinely detected by a test, while the
+    # third is unchecked. The one-item case catches the old false green exit.
+    no_tests = """from lib import probe
+if probe() == 1:
+    def test_probe():
+        assert probe() == 1
+"""
+    mixed_tests = """from lib import probe
+if probe()[0] == 1:
+    def test_probe():
+        assert probe()[1] == 2
+"""
+    cases = (
+        ("def probe():\n    return 1\n", no_tests,
+         "1 mutation(s), 0 caught, 0 survived, 1 inconclusive"),
+        ("def probe():\n    return (1, 2, 3)\n", mixed_tests,
+         "3 mutation(s), 1 caught, 1 survived, 1 inconclusive"),
+    )
+    for index, (lib_source, tests_source, summary) in enumerate(cases):
+        uncertain = tempfile.mkdtemp()
+        try:
+            build(uncertain, tests_source, lib_source=lib_source)
+            code, out = run_verify(uncertain)
+            print("=== inconclusive mutant case %d ===" % (index + 1))
+            print(out)
+            if code != 2 or summary not in out or "test command exit 5" not in out:
+                failures.append("inconclusive mutant: expected exit 2 and "
+                                "accurate counts, got %d\n%s" % (code, out))
+            if "% caught" in out or "every mutation was caught" in out:
+                failures.append("inconclusive mutant produced a conclusive score")
+            # Read bytes to detect line-ending changes as well as source edits.
+            with io.open(os.path.join(uncertain, "lib.py"), "rb") as fh:
+                if fh.read() != lib_source.encode("utf-8"):
+                    failures.append("inconclusive mutation did not restore source")
+            if os.path.exists(os.path.join(uncertain, ".vacuity-journal.json")):
+                failures.append("inconclusive mutation left a journal")
+        finally:
+            shutil.rmtree(uncertain, ignore_errors=True)
+
+    # ---- 5. dry run must not modify anything ----------------------------
     dry = tempfile.mkdtemp()
     try:
         # A red suite must still be able to inspect the planned mutations.
@@ -198,7 +239,8 @@ def main():
             print("  - " + f)
         return 1
     print("verify self-checks passed: catches planted defects, restores source, "
-          "rejects an invalid baseline, and dry-runs without executing tests")
+          "rejects invalid baselines and inconclusive mutants, "
+          "and dry-runs without executing tests")
     return 0
 
 

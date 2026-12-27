@@ -279,6 +279,20 @@ class TestMutationGeneration(unittest.TestCase):
                          % (muts,))
 
 
+class TestMutationOutcomes(unittest.TestCase):
+    """Only conclusive pytest exit codes prove something about a mutant."""
+
+    def test_only_exit_zero_and_one_are_conclusive(self):
+        cases = [(0, "survived"), (1, "caught")]
+        cases += [(code, "inconclusive")
+                  for code in (2, 3, 4, 5, 6, 124, -15, 42)]
+        for code, expected in cases:
+            with self.subTest(returncode=code):
+                result = runner.TestResult(code, 0.0, "")
+                self.assertEqual(expected, result.outcome)
+                self.assertEqual(code == 0, result.passed)
+
+
 class TestJournalRecovery(unittest.TestCase):
     """A killed run must not leave source modified."""
 
@@ -303,6 +317,29 @@ class TestJournalRecovery(unittest.TestCase):
         finally:
             import shutil
             shutil.rmtree(d, ignore_errors=True)
+
+    def test_journal_preserves_unknown_result_and_exit_code(self):
+        import tempfile
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mod.py")
+            original = "x = 1\n"
+            j = runner.Journal(directory)
+            j.record(path, original)
+            mut = runner.Mutation(1, 4, "constant", "1", "2")
+            # The legacy boolean result remains supported.
+            j.add_result(path, mut, True)
+            j.add_result(path, mut, None, returncode=5)
+            results = j.load()[path]["results"]
+            self.assertIs(results[0]["caught"], True)
+            self.assertIsNone(results[1]["caught"])
+            self.assertEqual(5, results[1]["returncode"])
+            with io.open(path, "w", encoding="utf-8") as fh:
+                fh.write("x = 2\n")
+            self.assertEqual([path], j.restore_pending())
+            with io.open(path, "r", encoding="utf-8") as fh:
+                self.assertEqual(original, fh.read())
+            self.assertFalse(os.path.exists(j.path))
 
     def test_journal_leaves_untouched_file_alone(self):
         import tempfile

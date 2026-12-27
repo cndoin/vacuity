@@ -185,6 +185,15 @@ with no collected tests, or a timeout stops verification with exit `2` and no
 mutation score. Otherwise an unrelated pre-existing failure could make every
 mutation look caught. `--dry-run` does not run this baseline.
 
+After a green baseline, only a mutation run with pytest exit `1` counts as
+caught; exit `0` means it survived. All other exit codes are inconclusive,
+including collection errors, interrupted or timed-out runs, and infrastructure
+failures (see [pytest exit codes](https://docs.pytest.org/en/stable/reference/exit-codes.html)).
+Verification reports counts for caught, survived and inconclusive mutations. If
+any are inconclusive it returns exit `2`, even if other mutations survived, and
+does not report a percentage. Use `--verbose` to inspect the test output. Source
+restoration and journalling still apply to every attempted mutation.
+
 In CI:
 
 ```yaml
@@ -214,7 +223,7 @@ Python 3.8+. Standard library only, enforced by CI.
 
 ## Every finding this tool reports, it reports on itself
 
-The suite has 49 tests, and its main job is proving the detectors can fail:
+The suite has 51 tests, and its main job is proving the detectors can fail:
 
 - **each detector is tested against a fixture that must be flagged and one that
   must not.** A detector that fires on everything is as useless as one that fires

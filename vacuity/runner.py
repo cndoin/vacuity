@@ -247,13 +247,17 @@ class Journal(object):
             }
             self.save(data)
 
-    def add_result(self, path: str, mutation: Mutation, caught: bool) -> None:
+    def add_result(self, path: str, mutation: Mutation,
+                   caught: Optional[bool], returncode: Optional[int] = None) -> None:
+        """Record a proven result, or caught=None for an inconclusive run."""
         data = self.load()
         entry = data.setdefault(path, {})
-        entry.setdefault("results", []).append(
-            {"line": mutation.lineno, "kind": mutation.kind,
-             "before": mutation.before, "after": mutation.after,
-             "caught": caught})
+        result = {"line": mutation.lineno, "kind": mutation.kind,
+                  "before": mutation.before, "after": mutation.after,
+                  "caught": caught}
+        if returncode is not None:
+            result["returncode"] = returncode
+        entry.setdefault("results", []).append(result)
         self.save(data)
 
     def clear(self) -> None:
@@ -299,6 +303,20 @@ class TestResult(object):
     @property
     def passed(self):
         return self.returncode == 0
+
+    @property
+    def outcome(self) -> str:
+        """Treat only pytest's two conclusive test exit codes as evidence.
+
+        Other codes include interruptions, infrastructure failures, collection
+        problems, the timeout sentinel (124), and subprocess signal exits.
+        See https://docs.pytest.org/en/stable/reference/exit-codes.html.
+        """
+        if self.returncode == 0:
+            return "survived"
+        if self.returncode == 1:
+            return "caught"
+        return "inconclusive"
 
 
 def run_test_target(target: str, cwd: str, timeout: float = 120.0,

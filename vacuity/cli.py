@@ -150,7 +150,9 @@ def cmd_verify(args) -> int:
             return 2
 
     total = 0
+    caught_total = 0
     survived_total = 0
+    inconclusive_total = 0
     results = []
 
     _emit("verifying %d source file(s) under %s" % (len(sources), root))
@@ -167,6 +169,7 @@ def cmd_verify(args) -> int:
 
         rel = os.path.relpath(path, root)
         survived = []
+        attempted_file = 0
         for mut in muts:
             mutated = runner.apply_mutation(original, mut)
             if mutated == original:
@@ -188,23 +191,35 @@ def cmd_verify(args) -> int:
                 with io.open(path, "w", encoding="utf-8", newline="") as fh:
                     fh.write(original)
 
-            caught = not res.passed
             total += 1
-            journal.add_result(path, mut, caught)
-            if not caught:
+            attempted_file += 1
+            outcome = res.outcome
+            journal.add_result(path, mut,
+                               None if outcome == "inconclusive" else outcome == "caught",
+                               returncode=res.returncode)
+            if outcome == "survived":
                 survived_total += 1
                 survived.append(mut)
                 results.append({"file": rel, "mutation": mut.as_dict()})
                 _emit("  SURVIVED  %s:%d  %s -> %s  (%s)"
                       % (rel, mut.lineno, mut.before, mut.after, mut.kind))
-            elif args.verbose:
-                _emit("  caught    %s:%d  %s -> %s"
-                      % (rel, mut.lineno, mut.before, mut.after))
+            elif outcome == "caught":
+                caught_total += 1
+                if args.verbose:
+                    _emit("  caught    %s:%d  %s -> %s"
+                          % (rel, mut.lineno, mut.before, mut.after))
+            else:
+                inconclusive_total += 1
+                _emit("  INCONCLUSIVE  %s:%d  %s -> %s  (%s; test command exit %d)"
+                      % (rel, mut.lineno, mut.before, mut.after,
+                         mut.kind, res.returncode))
+                if args.verbose and res.output.strip():
+                    _emit(res.output.rstrip())
 
         if survived and not args.dry_run:
             _emit("")
             _emit("  %s: %d/%d mutations survived -- your tests did not notice"
-                  % (rel, len(survived), len(muts)))
+                  % (rel, len(survived), attempted_file))
             _emit("")
 
     journal.clear()
@@ -218,12 +233,22 @@ def cmd_verify(args) -> int:
     if total == 0:
         _emit("no mutations could be generated; nothing was verified")
         return 2
-    pct = 100.0 * (total - survived_total) / total
-    _emit("%d mutation(s), %d survived, %.1f%% caught" % (total, survived_total, pct))
+    summary = "%d mutation(s), %d caught, %d survived, %d inconclusive" % (
+        total, caught_total, survived_total, inconclusive_total)
+    if not inconclusive_total:
+        summary += ", %.1f%% caught" % (100.0 * caught_total / total)
+    _emit(summary)
     if survived_total:
         _emit("")
         _emit("A surviving mutation means the code changed and every test still passed.")
         _emit("Those are the lines your suite does not actually check.")
+    if inconclusive_total:
+        _emit("")
+        _emit("Verification incomplete: an inconclusive run does not prove "
+              "that a mutation was caught. No percentage reported.")
+        _emit("Check test command exit codes and use --verbose for test output.")
+        return 2
+    if survived_total:
         return 1
     _emit("every mutation was caught -- the tests do constrain the code")
     return 0
